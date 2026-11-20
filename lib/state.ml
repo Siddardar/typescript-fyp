@@ -102,13 +102,27 @@ let may_alias_root a b (d : t) =
   | Some x, Some y -> x = y
   | _ -> true
 
+(* One field chain reaches into the other, so the two could denote the same
+   location. Chains that diverge cannot: c.v and b.w are different fields
+   whatever the roots turn out to be. *)
+let rec chains_compatible a b =
+  match (a, b) with
+  | [], _ | _, [] -> true
+  | x :: xs, y :: ys -> x = y && chains_compatible xs ys
+
 let may_alias (p : path) (q : path) (d : t) =
-  let rec compatible a b =
-    match (a, b) with
-    | [], _ | _, [] -> true
-    | x :: xs, y :: ys -> x = y && compatible xs ys
-  in
-  compatible p.fields q.fields && may_alias_root p.root q.root d
+  chains_compatible p.fields q.fields && may_alias_root p.root q.root d
+
+(* Certainly the same location: identical chains, and roots known to be the
+   same object. A write through one is a write through the other, so a strong
+   update carries across instead of the refinement being dropped. *)
+let must_alias (p : path) (q : path) (d : t) =
+  p.fields = q.fields
+  && (p.root = q.root
+     ||
+     match (loc_of p.root d, loc_of q.root d) with
+     | Some x, Some y -> x = y
+     | _ -> false)
 
 let type_in_conjunct c (p : path) =
   let rec go current prefix = function
@@ -182,23 +196,25 @@ let refine_out name t d = refine name (Ty.not_ t) d
 let forget_aliases (p : path) (d : t) : t =
   if is_var p then d
   else
-    let rec compatible a b =
-      match (a, b) with
-      | [], _ | _, [] -> true
-      | x :: xs, y :: ys -> x = y && compatible xs ys
-    in
     List.map
       (fun c ->
         {
           c with
-          bindings =
-            List.filter
-              (fun (q, _) ->
-                is_var q
-                || not (compatible p.fields q.fields && may_alias_root p.root q.root d))
-              c.bindings;
+          bindings = List.filter (fun (q, _) -> is_var q || not (may_alias p q d)) c.bindings;
         })
       d
+
+(* Every path that certainly denotes the same location as [p], [p] included.
+
+   Built from the known locations rather than from what happens to be recorded,
+   so a write lands on a name even if nothing had been noted about it yet. *)
+let aliases_of (p : path) (d : t) =
+  let roots =
+    List.concat_map (fun c -> List.map fst c.locs) d
+    |> List.sort_uniq compare
+    |> List.filter (fun r -> r <> p.root && must_alias (var r) (var p.root) d)
+  in
+  List.map (fun r -> { root = r; fields = p.fields }) (p.root :: roots)
 
 let forget_path (p : path) (d : t) : t =
   let under (q : path) =
@@ -208,6 +224,18 @@ let forget_path (p : path) (d : t) : t =
   in
   List.map
     (fun c -> { c with bindings = List.filter (fun (q, _) -> not (under q)) c.bindings })
+    d
+
+(* Drop what was recorded about one variable's fields, keeping the variable
+   itself. Rebinding a name makes facts about its fields stale without
+   changing the name's own type. *)
+let forget_fields_of root (d : t) : t =
+  List.map
+    (fun c ->
+      {
+        c with
+        bindings = List.filter (fun (q, _) -> q.root <> root || is_var q) c.bindings;
+      })
     d
 
 let forget_fields (d : t) : t =

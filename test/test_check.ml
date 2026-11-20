@@ -597,6 +597,66 @@ function f(b: Box) {
   if (typeof b.v === "string") { opaque(b); wantsNumber(b.v); }
 }|})
 
+(* --- a strong update reaches every name for that location ------------------
+
+   Two names with the same KNOWN location certainly denote the same object, so
+   a write through one is a write through the other and the new type carries
+   across. Names that only MAY be the same are dropped instead, since they
+   either got the write or kept their old value and the checker cannot tell
+   which. *)
+
+let () =
+  (* read back through the other name, after a direct write *)
+  accepts
+    (q
+       {|function f(c: Box) {
+  let alias = c;
+  if (typeof c.v === "string") { alias.v = 42; wantsNumber(c.v); }
+}|});
+  (* and after a call *)
+  accepts
+    (q
+       {|function writes(c: Box) { c.v = 42; }
+function f(c: Box) {
+  let alias = c;
+  if (typeof c.v === "string") { writes(alias); wantsNumber(c.v); }
+}|});
+  (* it is a number now, so it is no longer a string *)
+  rejects
+    (q
+       {|function f(c: Box) {
+  let alias = c;
+  if (typeof c.v === "string") { alias.v = 42; wantsString(c.v); }
+}|});
+  (* distinct parameters have distinct locations, so a write through one
+     leaves the other's narrowing intact rather than replacing it *)
+  rejects
+    (q
+       {|function f(a: Box, b: Box) {
+  if (typeof a.v === "string") { b.v = 42; wantsNumber(a.v); }
+}|});
+  accepts
+    (q
+       {|function f(a: Box, b: Box) {
+  if (typeof a.v === "string") { b.v = 42; wantsString(a.v); }
+}|});
+  (* a value of unknown provenance only MAY alias, so the refinement is
+     dropped rather than replaced *)
+  rejects
+    (q
+       {|function id(x: Box): Box { return x; }
+function f(c: Box) {
+  let g = id(c);
+  if (typeof c.v === "string") { g.v = 42; wantsNumber(c.v); }
+}|});
+  (* rebinding a name discards its location, so it stops being a known alias *)
+  rejects
+    (q
+       {|function f(c: Box, other: Box) {
+  let alias = c;
+  if (typeof c.v === "string") { alias = other; alias.v = 42; wantsNumber(c.v); }
+}|})
+
 (* --- conditions and typeof ------------------------------------------------- *)
 
 let () =

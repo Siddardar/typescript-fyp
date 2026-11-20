@@ -119,12 +119,21 @@ let rec synth ctx d (e : Ast.expr) : Ty.t * State.t =
       let d =
         match path_of lhs with
         | Some p when not (State.is_var p) ->
-            (* A strong update on the target: this location definitely now
-               holds [t]. Anything that MAY be the same location is dropped
-               instead, since it either got this write or kept its old value
-               and the checker cannot tell which. *)
-            State.assign_path p t (State.forget_aliases p (State.forget_path p d))
-        | Some _ -> d  (* rebinding a variable is handled by its declaration *)
+            (* A strong update: this location definitely now holds [t], and so
+               does every name certainly denoting it. Anything that only MAY be
+               the same location is dropped instead, since it either got this
+               write or kept its old value and the checker cannot tell which.
+
+               The alias set is taken before anything is forgotten. *)
+            let same = State.aliases_of p d in
+            let d = State.forget_aliases p (State.forget_path p d) in
+            List.fold_left (fun d q -> State.assign_path q t d) d same
+        | Some p ->
+            (* Rebinding a variable changes which object it denotes, so its
+               location has to move with it. Leaving the old one in place
+               would let a later write through this name be attributed to
+               whatever it used to point at. *)
+            State.set_loc p.root (location_of d rhs) (State.forget_fields_of p.root d)
         | None -> State.forget_fields d
       in
       (t, d)
@@ -192,16 +201,26 @@ and apply_effects ctx d callee args =
               | None -> d
               | Some base ->
                   let written = List.fold_left State.field base t.fields in
+                  let same = State.aliases_of written d in
                   let d = State.forget_aliases written (State.forget_path written d) in
                   (* Where the callee's write always happens and its type is
-                     known, record it: a strong update through the argument.
-                     Otherwise the path falls back to its declared type. *)
+                     known, record it on every name certainly denoting that
+                     location. Otherwise the path falls back to its declared
+                     type. *)
                   if State.is_var written then d
                   else
                     match t.wrote with
-                    | Some ty -> State.assign_path written ty d
+                    | Some ty -> List.fold_left (fun d q -> State.assign_path q ty d) d same
                     | None -> d))
         d targets
+
+(* Which object an expression denotes. A value built right here is nobody
+   else's; a plain copy is the same object; anything else is unknown. *)
+and location_of d (value : Ast.expr) =
+  match value with
+  | Ast.ObjectLit _ -> Some (State.fresh_loc ())
+  | Ast.Ident other -> State.loc_of other d
+  | _ -> None
 
 and assign_target ctx d (lhs : Ast.expr) =
   match lhs with
@@ -235,14 +254,7 @@ let rec stmt ctx d (s : Ast.stmt) : State.t =
       let _, d = synth ctx d e in
       d
   | Ast.VarDecl { name; ty = annotation; value; _ } ->
-      (* Which object the new name denotes. A value built right here is nobody
-         else's; a plain copy is the same object; anything else is unknown. *)
-      let location =
-        match value with
-        | Ast.ObjectLit _ -> Some (State.fresh_loc ())
-        | Ast.Ident other -> State.loc_of other d
-        | _ -> None
-      in
+      let location = location_of d value in
       let t, d =
         match annotation with
         | Some a ->
