@@ -1,0 +1,14 @@
+{
+  "name": "tshl-frontend",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Translates a TypeScript subset into the tagged-row core",
+  "scripts": {
+    "build": "tsc -p .",
+    "test": "npm run build && sh test/run.sh"
+  },
+  "devDependencies": {
+    "@types/node": "20.19.25",
+    "typescript": "5.9.3"
+  }
+}

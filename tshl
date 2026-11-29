@@ -5,6 +5,13 @@
 #   ./tshl -s "let x = 1;"      type-check a string
 #   ./tshl parse file.ts        print the parsed AST
 #   ./tshl bench                run the benchmark comparison
+#   ./tshl translate file.ts    translate to the core and print it
+#                               (a tsconfig.json translates a whole project)
+#   ./tshl report file.ts       what was translated, skipped, and cast
+#   ./tshl test-frontend        the front end's golden tests
+#
+# translate, report, and test-frontend need the front end built once:
+#   (cd frontend && npm install && npm run build)
 #
 # Any other argument is passed straight through to the binary.
 
@@ -17,6 +24,12 @@ case "$1" in
   '')         exec "$bin" ;;
   -s)         shift; exec "$bin" check-string "$@" ;;
   bench)      exec sh "$root/_refs/ts/testing/run.sh" ;;
+  translate)  shift
+              json=$(node "$root/frontend/dist/main.js" "$@") || exit $?
+              printf '%s\n' "$json" | exec "$bin" core - ;;
+  report)     shift; exec node "$root/frontend/dist/main.js" --report "$@" ;;
+  test-frontend)
+              exec sh "$root/frontend/test/run.sh" ;;
   check|check-string|parse|parse-string)
               exec "$bin" "$@" ;;
   *)          exec "$bin" check "$@" ;;   # a bare path means check

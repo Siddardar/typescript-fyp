@@ -1,0 +1,196 @@
+(* Reading the core from the JSON the front end writes.
+
+   The format is the direct serialisation of Core: one object per
+   constructor, with its kind in a one-letter field ("t" for types, "v" for
+   values, "e" for expressions, "p" for patterns, "d" for declarations).
+   Anything else is rejected with the path to the offending node, so a front
+   end bug shows up here rather than as a confusing type error later. *)
+
+open Core
+
+exception Malformed of string
+
+type json = Yojson.Safe.t
+
+let fail fmt = Printf.ksprintf (fun s -> raise (Malformed s)) fmt
+
+let field name (j : json) =
+  match j with
+  | `Assoc kvs -> (
+      match List.assoc_opt name kvs with
+      | Some v -> v
+      | None -> fail "missing field %S in %s" name (Yojson.Safe.to_string j))
+  | _ -> fail "expected an object with field %S, got %s" name (Yojson.Safe.to_string j)
+
+let field_opt name (j : json) =
+  match j with
+  | `Assoc kvs -> ( match List.assoc_opt name kvs with Some `Null | None -> None | v -> v)
+  | _ -> None
+
+let string (j : json) = match j with `String s -> s | _ -> fail "expected a string, got %s" (Yojson.Safe.to_string j)
+let int (j : json) = match j with `Int i -> i | _ -> fail "expected an integer, got %s" (Yojson.Safe.to_string j)
+
+let number (j : json) =
+  match j with
+  | `Int i -> float_of_int i
+  | `Float f -> f
+  | _ -> fail "expected a number, got %s" (Yojson.Safe.to_string j)
+
+let bool (j : json) = match j with `Bool b -> b | _ -> fail "expected a boolean, got %s" (Yojson.Safe.to_string j)
+let list f (j : json) = match j with `List xs -> List.map f xs | _ -> fail "expected a list, got %s" (Yojson.Safe.to_string j)
+let kind tag j = string (field tag j)
+
+(* An absent list field is the empty list. *)
+let list_opt f = function None -> [] | Some j -> list f j
+
+(* "" is the anonymous token, shared by every anonymous row. *)
+let token j = match string j with "" -> Row.Anon | c -> Row.Tok c
+
+let key j =
+  match (field_opt "name" j, field_opt "pos" j) with
+  | Some n, None -> Row.Name (string n)
+  | None, Some i -> Row.Pos (int i)
+  | Some n, Some i -> Row.Composite (string n, int i)
+  | None, None -> fail "a key needs a name, a position, or both"
+
+let mode j =
+  match string j with
+  | "imm" -> Imm
+  | "mut" -> Mut
+  | "ro" -> Ro
+  | m -> fail "unknown field mode %S" m
+
+let base j =
+  match string j with
+  | "Float" -> Ty.Number
+  | "Str" -> Ty.String
+  | "Bool" -> Ty.Boolean
+  | b -> fail "unknown base type %S" b
+
+let lit j =
+  match (field_opt "str" j, field_opt "num" j, field_opt "bool" j) with
+  | Some s, None, None -> Ty.LStr (string s)
+  | None, Some n, None -> Ty.LNum (number n)
+  | None, None, Some b -> Ty.LBool (bool b)
+  | _ -> fail "a literal type needs exactly one of str, num, bool"
+
+let rec ty j =
+  match kind "t" j with
+  | "top" -> Top
+  | "bot" -> Bot
+  | "base" -> Base (base (field "b" j))
+  | "lit" -> Lit (lit j)
+  | "token" -> Token (token (field "tok" j))
+  | "row" ->
+      let kind = if bool (field "open" j) then Row.Open else Row.Closed in
+      Row { kind; fields = list row_field (field "fields" j) }
+  | "arrow" -> Arrow (list ty (field "params" j), ty (field "ret" j))
+  | "and" -> connective (fun a b -> And (a, b)) Top j
+  | "or" -> connective (fun a b -> Or (a, b)) Bot j
+  | "not" -> Not (ty (field "a" j))
+  | "pred" -> Pred (string (field "name" j), list_opt ty (field_opt "args" j))
+  | "tvar" -> TVar (string (field "name" j))
+  | "forall" -> Forall (list string (field "vars" j), ty (field "body" j))
+  | t -> fail "unknown type form %S" t
+
+(* "and" and "or" carry a list, folded left; the empty list is the unit. *)
+and connective op unit j =
+  match list ty (field "args" j) with [] -> unit | t :: ts -> List.fold_left op t ts
+
+and row_field j = { key = key (field "key" j); mode = mode (field "mode" j); ty = ty (field "ty" j) }
+
+let param j = (string (field "x" j), ty (field "ty" j))
+
+let rec value j =
+  match kind "v" j with
+  | "var" -> Var (string (field "x" j))
+  | "num" -> Num (number (field "n" j))
+  | "str" -> Str (string (field "s" j))
+  | "bool" -> Bool (bool (field "b" j))
+  | "null" -> Null
+  | "undefined" -> Undefined
+  | "lam" -> Lam (lam j)
+  | v -> fail "unknown value form %S" v
+
+and lam j =
+  {
+    tparams = list_opt string (field_opt "tparams" j);
+    params = list param (field "params" j);
+    ret = ty (field "ret" j);
+    body = expr (field "body" j);
+  }
+
+and expr j =
+  match kind "e" j with
+  | "val" -> Val (value (field "v" j))
+  | "app" -> App (value (field "f" j), list value (field "args" j))
+  | "let" -> Let (string (field "x" j), expr (field "rhs" j), expr (field "body" j))
+  | "letrec" ->
+      let bind b =
+        match value (field "lam" b) with
+        | Lam l -> (string (field "x" b), ty (field "ty" b), l)
+        | _ -> fail "let rec binds a function"
+      in
+      LetRec (list bind (field "binds" j), expr (field "body" j))
+  | "new" ->
+      let init i =
+        { ikey = key (field "key" i); imode = mode (field "mode" i); ity = ty (field "ty" i); ivalue = value (field "v" i) }
+      in
+      New (token (field "tok" j), list init (field "fields" j))
+  | "read" -> Read (value (field "v" j), key (field "key" j))
+  | "write" -> Write (value (field "v" j), key (field "key" j), value (field "rhs" j))
+  | "match" ->
+      let arm a = (pattern (field "p" a), expr (field "body" a)) in
+      Match (value (field "v" j), list arm (field "arms" j))
+  | "cast" -> Cast (ty (field "ty" j), value (field "v" j))
+  | "tapp" -> TApp (value (field "v" j), list ty (field "tys" j))
+  | "raise" ->
+      let v = value (field "v" j) in
+      if Option.fold ~none:false ~some:bool (field_opt "tracked" j) then RaiseTE v else Raise v
+  | "leto" -> Leto (string (field "x" j), expr (field "rhs" j), expr (field "body" j))
+  | e -> fail "unknown expression form %S" e
+
+and pattern j =
+  match kind "p" j with
+  | "wild" -> PWild
+  | "var" -> PVar (string (field "x" j))
+  | "type" -> PType (ty (field "ty" j))
+  | "typed" -> PTyped (string (field "x" j), ty (field "ty" j))
+  | "fields" ->
+      let f x = (key (field "key" x), pattern (field "p" x)) in
+      PFields (Option.map token (field_opt "tok" j), list f (field "fields" j))
+  | p -> fail "unknown pattern form %S" p
+
+let src j = { file = string (field "file" j); line = int (field "line" j) }
+
+let decl j =
+  match kind "d" j with
+  | "pred" ->
+      Pred { name = string (field "name" j); params = list_opt string (field_opt "params" j); ty = ty (field "ty" j) }
+  | "global" -> Global { name = string (field "name" j); ty = ty (field "ty" j); src = src (field "src" j) }
+  | "prim" ->
+      Prim
+        {
+          name = string (field "name" j);
+          tparams = list_opt string (field_opt "tparams" j);
+          params = list ty (field "params" j);
+          rest = Option.map ty (field_opt "rest" j);
+          ret = ty (field "ret" j);
+        }
+  | "fun" -> (
+      match value (field "lam" j) with
+      | Lam l -> Fun { name = string (field "name" j); lam = l; src = src (field "src" j) }
+      | _ -> fail "a fun declaration holds a function")
+  | "skipped" ->
+      Skipped
+        {
+          name = string (field "name" j);
+          ty = Option.map ty (field_opt "ty" j);
+          reason = string (field "reason" j);
+          src = src (field "src" j);
+        }
+  | d -> fail "unknown declaration form %S" d
+
+let program (j : json) : program = list decl (field "decls" j)
+let of_string s = program (Yojson.Safe.from_string s)
+let of_file path = program (Yojson.Safe.from_file path)

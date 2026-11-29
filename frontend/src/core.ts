@@ -1,0 +1,122 @@
+// The core language, as the JSON the OCaml side reads (lib/coreJson.ml).
+//
+// One object per constructor of lib/core.ml, tagged by a one-letter field:
+// "t" for types, "v" for values, "e" for expressions, "p" for patterns, "d"
+// for declarations. Keep the two files in step.
+
+export type Ty =
+  | { t: "top" }
+  | { t: "bot" }
+  | { t: "base"; b: "Float" | "Str" | "Bool" }
+  | { t: "lit"; str?: string; num?: number; bool?: boolean }
+  | { t: "token"; tok: string }
+  | { t: "row"; open: boolean; fields: Field[] }
+  | { t: "arrow"; params: Ty[]; ret: Ty }
+  | { t: "and"; args: Ty[] }
+  | { t: "or"; args: Ty[] }
+  | { t: "not"; a: Ty }
+  | { t: "pred"; name: string; args?: Ty[] }
+  | { t: "tvar"; name: string }
+  | { t: "forall"; vars: string[]; body: Ty };
+
+export interface Key { name?: string; pos?: number }
+export type Mode = "imm" | "mut" | "ro";
+export interface Field { key: Key; mode: Mode; ty: Ty }
+
+// tparams makes the function polymorphic: Fig. 2's type abstraction.
+export interface Lam { v: "lam"; tparams?: string[]; params: { x: string; ty: Ty }[]; ret: Ty; body: Expr }
+
+export type Value =
+  | { v: "var"; x: string }
+  | { v: "num"; n: number }
+  | { v: "str"; s: string }
+  | { v: "bool"; b: boolean }
+  | { v: "null" }
+  | { v: "undefined" }
+  | Lam;
+
+export interface Init { key: Key; mode: Mode; ty: Ty; v: Value }
+
+export type Expr =
+  | { e: "val"; v: Value }
+  | { e: "app"; f: Value; args: Value[] }
+  | { e: "let"; x: string; rhs: Expr; body: Expr }
+  | { e: "letrec"; binds: { x: string; ty: Ty; lam: Lam }[]; body: Expr }
+  | { e: "new"; tok: string; fields: Init[] }
+  | { e: "read"; v: Value; key: Key }
+  | { e: "write"; v: Value; key: Key; rhs: Value }
+  | { e: "match"; v: Value; arms: { p: Pattern; body: Expr }[] }
+  | { e: "cast"; ty: Ty; v: Value }
+  | { e: "tapp"; v: Value; tys: Ty[] }
+  | { e: "raise"; v: Value; tracked?: boolean }
+  | { e: "leto"; x: string; rhs: Expr; body: Expr };
+
+export type Pattern =
+  | { p: "wild" }
+  | { p: "var"; x: string }
+  | { p: "type"; ty: Ty }
+  | { p: "typed"; x: string; ty: Ty }
+  | { p: "fields"; tok?: string; fields: { key: Key; p: Pattern }[] };
+
+export interface Src { file: string; line: number }
+
+export type Decl =
+  | { d: "pred"; name: string; params?: string[]; ty: Ty }
+  | { d: "prim"; name: string; tparams?: string[]; params: Ty[]; rest?: Ty; ret: Ty }
+  | { d: "global"; name: string; ty: Ty; src: Src }
+  | { d: "fun"; name: string; lam: Lam; src: Src }
+  | { d: "skipped"; name: string; ty?: Ty; reason: string; src: Src };
+
+export interface Program { decls: Decl[] }
+
+// --- shorthands --------------------------------------------------------------
+
+export const top: Ty = { t: "top" };
+export const bot: Ty = { t: "bot" };
+export const float: Ty = { t: "base", b: "Float" };
+export const str: Ty = { t: "base", b: "Str" };
+export const bool: Ty = { t: "base", b: "Bool" };
+export const nullTy: Ty = { t: "token", tok: "Null" };
+export const undefinedTy: Ty = { t: "token", tok: "Undefined" };
+export const anyRow: Ty = { t: "row", open: true, fields: [] };
+export const tvar = (name: string): Ty => ({ t: "tvar", name });
+export const pred = (name: string, args: Ty[] = []): Ty => (args.length ? { t: "pred", name, args } : { t: "pred", name });
+export const not = (a: Ty): Ty => ({ t: "not", a });
+
+// The row of an untracked exception, UE(v): token UE, payload at position 0.
+export const ueToken = "UE";
+export const ueKey: Key = { pos: 0 };
+// A tracked exception, TE(v), for a return, break, or continue leaving a try.
+export const teToken = "TE";
+// Everything but a tracked exception: main_named's translation of Python's
+// Any (App. C.6), used here for any and unknown.
+export const notTE: Ty = { t: "not", a: { t: "token", tok: "TE" } };
+// A cell, {mut contents: T}: a reassigned local a closure captures, or a global.
+export const contents = "contents";
+
+export const v = (x: string): Value => ({ v: "var", x });
+export const undef: Value = { v: "undefined" };
+export const val = (value: Value): Expr => ({ e: "val", v: value });
+export const app = (f: Value, args: Value[]): Expr => ({ e: "app", f, args });
+export const name = (n: string): Key => ({ name: n });
+
+// A union, flattened, with duplicates removed. One member is itself; none is Bot.
+export function or(ts: Ty[]): Ty {
+  const flat: Ty[] = [];
+  const seen = new Set<string>();
+  for (const t of ts) {
+    for (const u of t.t === "or" ? t.args : [t]) {
+      const k = JSON.stringify(u);
+      if (!seen.has(k)) { seen.add(k); flat.push(u); }
+    }
+  }
+  if (flat.length === 0) return bot;
+  if (flat.length === 1) return flat[0];
+  return { t: "or", args: flat };
+}
+
+export function and(ts: Ty[]): Ty {
+  if (ts.length === 0) return top;
+  if (ts.length === 1) return ts[0];
+  return { t: "and", args: ts };
+}
