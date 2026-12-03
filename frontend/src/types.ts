@@ -95,6 +95,8 @@ export class Types {
     if (f & (F.BigInt | F.BigIntLiteral | F.ESSymbol | F.UniqueESSymbol))
       throw new Unsupported("bigint or symbol");
     if (f & F.TypeParameter) return this.typeParameter(t);
+    // object: any value but a primitive.
+    if (f & F.NonPrimitive) return C.and([C.notTE, C.not(C.or([C.str, C.float, C.bool, C.nullTy, C.undefinedTy]))]);
     // An enum's type is a union of its members, and tsc gives it the enum as
     // an alias, so ty has already named it.
     if (t.isUnion()) return C.or(this.unionMembers(t).map((m) => this.ty(m)));
@@ -284,7 +286,13 @@ export class Types {
       return this.signature(calls[0]);
     }
     if (t.getConstructSignatures().length > 0) throw new Unsupported("class");
-    if (checker.getIndexInfosOfType(t).length > 0) throw new Unsupported("index signature");
+    const dict = dictInfo(checker, t);
+    if (dict) {
+      const name = dict.isReadonly ? "ReadonlyDict" : "Dict";
+      this.library(name);
+      return C.pred(name, [this.ty(dict.type)]);
+    }
+    if (checker.getIndexInfosOfType(t).length > 0) throw new Unsupported("an index signature on numbers or alongside fixed fields");
     // TypeScript object types are structural: a value with more fields still
     // fits, so the row is open.
     return { t: "row", open: true, fields: props.map((p) => this.field(p)) };
@@ -355,6 +363,7 @@ export class Types {
       return this.structural(t);
     if (t.flags & F.Object) {
       if (this.checker.isArrayType(t)) return { t: "token", tok: "Array" };
+      if (dictInfo(this.checker, t)) return { t: "token", tok: "Dict" };
       // A class or library instance is told apart by its brand, which no
       // write can change.
       const sym = ((t as ts.TypeReference).target ?? t).symbol;
@@ -375,6 +384,16 @@ export function isReadonly(p: ts.Symbol): boolean {
   const decls = p.declarations ?? [];
   return decls.length > 0
     && decls.every((d) => (ts.getCombinedModifierFlags(d as ts.Declaration) & ts.ModifierFlags.Readonly) !== 0);
+}
+
+// A dictionary type, { [k: string]: T } or Record<string, T>: one string
+// index signature and no fixed fields. Its value type and whether it is
+// readonly; undefined for any other type.
+export function dictInfo(ch: ts.TypeChecker, t: ts.Type): ts.IndexInfo | undefined {
+  if (!(t.flags & ts.TypeFlags.Object) || t.getCallSignatures().length > 0) return undefined;
+  const infos = ch.getIndexInfosOfType(t);
+  if (infos.length !== 1 || !(infos[0].keyType.flags & ts.TypeFlags.String)) return undefined;
+  return ch.getPropertiesOfType(t).length === 0 ? infos[0] : undefined;
 }
 
 // The brand field of class or library type C: is%C, holding tok(C).

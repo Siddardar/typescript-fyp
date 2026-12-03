@@ -25,7 +25,7 @@ import * as C from "./core";
 import { Fresh, Globals, stem } from "./names";
 import { ARRAY_METHODS, GLOBAL_FUNCTIONS, NUMBER_METHODS, NUMBER_OPS, PRIMS, PrimSig, STRING_METHODS } from "./prims";
 import { NarrowEntry, Report } from "./report";
-import { brand, classMembers, isLibSymbol as fromLibrary, isLibraryClass, members, Types, Unsupported, isReadonly } from "./types";
+import { brand, classMembers, dictInfo, isLibSymbol as fromLibrary, isLibraryClass, members, Types, Unsupported, isReadonly } from "./types";
 
 // --- environments --------------------------------------------------------------
 
@@ -127,7 +127,9 @@ type Target =
   | { k: "name"; id: ts.Identifier; sym: ts.Symbol }
   | { k: "field"; node: ts.PropertyAccessExpression; obj: R }
   | { k: "element"; node: ts.ElementAccessExpression; arr: R; index: R; arrTs: ts.Type; elem: ts.Type }
-  | { k: "slot"; node: ts.ElementAccessExpression; obj: R; pos: number; objTs: ts.Type };
+  | { k: "slot"; node: ts.ElementAccessExpression; obj: R; pos: number; objTs: ts.Type }
+  | { k: "dict"; node: ts.Expression; obj: R; key: C.Value; objTs: ts.Type; elem: ts.Type }
+  | { k: "keyed"; node: ts.ElementAccessExpression; obj: R; key: R; keys: string[] };
 
 type FunctionNode = ts.FunctionDeclaration | ts.FunctionExpression | ts.ArrowFunction | ts.MethodDeclaration
   | ts.ConstructorDeclaration;
@@ -175,6 +177,12 @@ export function translateProgram(program: ts.Program, report: Report): C.Program
 
   const funs: C.Decl[] = [];
   for (const file of files) {
+    // A file with // @ts-nocheck was not checked by tsc, so the D7 gate says
+    // nothing about it: every function in it is skipped.
+    if (hasNoCheck(file)) {
+      funs.push(...uncheckedFile(ctx, file));
+      continue;
+    }
     const top: ts.Statement[] = [];
     for (const s of file.statements) {
       if (ts.isFunctionDeclaration(s)) {
@@ -241,6 +249,7 @@ function translateFunction(ctx: Ctx, decl: ts.FunctionDeclaration): C.Decl {
   }
   const name = ctx.globals.declare(decl, decl.name.text, file.fileName);
   try {
+    suppressed(decl);
     const lam = new FunctionTranslator(ctx, decl).lam(new Env());
     ctx.report.translated.push(name);
     return { d: "fun", name, lam, src };
@@ -260,6 +269,7 @@ function translateMain(ctx: Ctx, file: ts.SourceFile, body: ts.Statement[]): C.D
   const name = ctx.globals.declare(file, `main%${stem(file.fileName)}`, file.fileName);
   const src = { file: ctx.report.file(file.fileName), line: lineOf(body[0]) };
   try {
+    for (const s of body) suppressed(s);
     const lam = new FunctionTranslator(ctx, body).lam(new Env());
     ctx.report.translated.push(name);
     return { d: "fun", name, lam, src };
@@ -303,6 +313,7 @@ function translateClass(ctx: Ctx, decl: ts.ClassDeclaration): C.Decl[] {
     const isStatic = !!(ts.getCombinedModifierFlags(m) & ts.ModifierFlags.Static);
     const name = isStatic ? `${cls}%static%${m.name.text}` : `${cls}%${m.name.text}`;
     try {
+      suppressed(m);
       const lam = new FunctionTranslator(ctx, m, new Fresh(), isStatic ? undefined : method).lam(new Env());
       ctx.report.translated.push(name);
       out.push({ d: "fun", name, lam, src: src(m) });
@@ -313,6 +324,7 @@ function translateClass(ctx: Ctx, decl: ts.ClassDeclaration): C.Decl[] {
   }
   const ctor = decl.members.find(ts.isConstructorDeclaration);
   try {
+    for (const m of decl.members) if (!ts.isMethodDeclaration(m)) suppressed(m);
     const t = new FunctionTranslator(ctx, ctor ?? [], fresh, undefined);
     const fields = t.fieldsLam(decl, ctor, method);
     out.push({ d: "fun", name: `${cls}%fields`, lam: fields, src: src(ctor ?? decl) });
@@ -326,6 +338,38 @@ function translateClass(ctx: Ctx, decl: ts.ClassDeclaration): C.Decl[] {
     out.push(skip(`${cls}%new`, ctor ?? decl, e));
   }
   return out;
+}
+
+// Whether a file opts out of type checking with // @ts-nocheck before its
+// first statement.
+function hasNoCheck(file: ts.SourceFile): boolean {
+  const head = file.text.slice(0, file.statements[0]?.getStart() ?? file.text.length);
+  return /@ts-nocheck/.test(head);
+}
+
+// Every function, class, and top-level statement of an unchecked file, skipped.
+function uncheckedFile(ctx: Ctx, file: ts.SourceFile): C.Decl[] {
+  const reason = "in a file with // @ts-nocheck, which tsc does not check";
+  const out: C.Decl[] = [];
+  const skip = (name: string, node: ts.Node) => {
+    ctx.report.skips.push({ name, src: ctx.report.where(node), reason });
+    out.push({ d: "skipped", name, reason, src: { file: ctx.report.file(file.fileName), line: lineOf(node) } });
+  };
+  let main = false;
+  for (const s of file.statements) {
+    if (ts.isFunctionDeclaration(s) && s.name) skip(ctx.globals.declare(s, s.name.text, file.fileName), s);
+    else if (ts.isClassDeclaration(s) && s.name) skip(`${s.name.text}%new`, s);
+    else if (!(ts.isTypeAliasDeclaration(s) || ts.isInterfaceDeclaration(s) || ts.isImportDeclaration(s)
+      || ts.isExportDeclaration(s) || ts.isEmptyStatement(s) || ts.isEnumDeclaration(s))) main = true;
+  }
+  if (main) skip(ctx.globals.declare(file, `main%${stem(file.fileName)}`, file.fileName), file.statements[0]);
+  return out;
+}
+
+// A // @ts-ignore or // @ts-expect-error comment switches off tsc's check of
+// the next line, so the D7 gate says nothing about it: refused.
+function suppressed(node: ts.Node): void {
+  if (/@ts-(ignore|expect-error)/.test(node.getFullText())) throw new Unsupported("a @ts-ignore or @ts-expect-error comment", node);
 }
 
 function lineOf(node: ts.Node): number {
@@ -828,11 +872,22 @@ class FunctionTranslator {
     if (ts.isPropertyAccessExpression(lhs)) {
       if (lhs.name.text === "length" && ch.isArrayType(ch.getTypeAtLocation(lhs.expression)))
         throw new Unsupported("assignment to an array's length", lhs);
+      const objTs = ch.getTypeAtLocation(lhs.expression);
+      const d = dictInfo(ch, objTs);
+      if (d) return { k: "dict", node: lhs, obj: this.expr(lhs.expression, env, seq), key: { v: "str", s: lhs.name.text }, objTs, elem: d.type };
       return { k: "field", node: lhs, obj: this.expr(lhs.expression, env, seq) };
     }
     if (ts.isElementAccessExpression(lhs)) {
       const objTs = ch.getTypeAtLocation(lhs.expression);
       const index = skipParens(lhs.argumentExpression);
+      const d = dictInfo(ch, objTs);
+      if (d) {
+        const obj = this.expr(lhs.expression, env, seq);
+        const key = this.dictKey(index, env, seq);
+        return { k: "dict", node: lhs, obj, key, objTs, elem: d.type };
+      }
+      const keys = this.knownKeys(index, objTs);
+      if (keys) return { k: "keyed", node: lhs, obj: this.expr(lhs.expression, env, seq), key: this.bound(this.expr(index, env, seq), seq), keys };
       if (ch.isTupleType(objTs) && ts.isNumericLiteral(index))
         return { k: "slot", node: lhs, obj: this.expr(lhs.expression, env, seq), pos: Number(index.text), objTs };
       if (!ch.isArrayType(objTs)) throw new Unsupported("assignment to a computed key", lhs);
@@ -853,6 +908,8 @@ class FunctionTranslator {
         const v = seq.bind({ e: "read", v: this.use(t.obj, t.objTs, seq), key: { pos: t.pos } });
         return { v, decl: [this.checker.getTypeAtLocation(t.node)] };
       }
+      case "dict": return this.dictGet(t.node, t.obj, t.key, t.objTs, t.elem, seq);
+      case "keyed": return this.keyedRead(t.node, t.obj, t.key, t.keys, seq);
     }
   }
 
@@ -881,6 +938,27 @@ class FunctionTranslator {
       case "slot": {
         const value = this.use(r, ch.getTypeAtLocation(t.node), seq);
         seq.named("_", { e: "write", v: this.use(t.obj, t.objTs, seq), key: { pos: t.pos }, rhs: value });
+        return value;
+      }
+      case "dict": {
+        const value = this.use(r, t.elem, seq);
+        const args = [this.use(t.obj, t.objTs, seq), t.key, value];
+        seq.named("_", this.primApp("dict.set", [this.types.ty(t.elem)], args, seq));
+        return value;
+      }
+      case "keyed": {
+        // One arm per key the index can be, each writing its field; any of
+        // those fields may have changed.
+        const value = this.bound({ v: this.use(r, ch.getTypeAtLocation(t.node), seq), decl: [] }, seq).v;
+        seq.named("_", {
+          e: "match", v: t.key.v,
+          arms: t.keys.map((key) => {
+            const s2 = new Seq(this.fresh);
+            const recv = this.receiver(t.obj, key, s2);
+            return { p: { p: "type", ty: { t: "lit", str: key } } as C.Pattern, body: s2.done({ e: "write", v: recv.value, key: C.name(key), rhs: value }) };
+          }),
+        });
+        for (const key of t.keys) env.afterWrite(key);
         return value;
       }
     }
@@ -1823,6 +1901,9 @@ class FunctionTranslator {
     }
     const fn = this.ctx.globals.of(target.valueDeclaration);
     if (fn) return { v: C.v(fn), decl: [ch.getTypeOfSymbol(target)] };
+    if (fromLibrary(target)) throw new Unsupported(`the library value ${target.name} used as a value`, node);
+    if ((target.declarations ?? []).filter(ts.isFunctionDeclaration).length > 1)
+      throw new Unsupported("an overloaded function", node);
     if (target.flags & ts.SymbolFlags.Enum) throw new Unsupported("an enum object used as a value", node);
     const d = target.valueDeclaration;
     if (d && ts.isFunctionDeclaration(d)) throw new Unsupported("use of a nested function before its declaration", node);
@@ -1902,6 +1983,11 @@ class FunctionTranslator {
       const elem = ch.getTypeArguments(objTs as ts.TypeReference)[0];
       return { v: this.primCall("array.length", [this.types.ty(elem)], [this.use(r, objTs, seq)], seq), decl: [ch.getNumberType()] };
     }
+    const d = dictInfo(ch, objTs);
+    if (d && !ch.getPropertyOfType(objTs, f)) {
+      const ro = this.expr(e.expression, env, seq);
+      return this.dictGet(e, ro, { v: "str", s: f }, objTs, d.type, seq);
+    }
     this.refuseDetachedMethod(e);
     const here = ch.getTypeAtLocation(e);
     const declared = this.declaredProperty(e);
@@ -1956,10 +2042,81 @@ class FunctionTranslator {
       const r = this.expr(e.expression, env, seq);
       return { v: seq.bind({ e: "read", v: this.use(r, recvTs, seq), key: { pos: Number(index.text) } }), decl: [here] };
     }
+    const d = dictInfo(ch, recvTs);
+    if (d) {
+      const ro = this.expr(e.expression, env, seq);
+      return this.dictGet(e, ro, this.dictKey(index, env, seq), recvTs, d.type, seq);
+    }
+    const keys = this.knownKeys(index, recvTs);
+    if (keys) {
+      const ro = this.expr(e.expression, env, seq);
+      return this.keyedRead(e, ro, this.bound(this.expr(index, env, seq), seq), keys, seq);
+    }
     if (!ch.isArrayType(recvTs)) throw new Unsupported("computed key", e);
     const ra = this.expr(e.expression, env, seq);
     const ri = this.expr(index, env, seq);
     return this.readElementOf(e, ra, ri, recvTs, seq);
+  }
+
+  // --- dictionaries and keyed reads ---------------------------------------------------------
+
+  // The key of a dictionary access, as a string: JavaScript converts a number
+  // key to its string, d[1] being d["1"].
+  private dictKey(index: ts.Expression, env: Env, seq: Seq): C.Value {
+    const ch = this.checker;
+    const t = ch.getTypeAtLocation(index);
+    const r = this.expr(index, env, seq);
+    if (this.isString(t)) return this.use(r, ch.getStringType(), seq);
+    if (this.isNumber(t)) return this.prim("String", [this.use(r, ch.getNumberType(), seq)], seq);
+    throw new Unsupported("a dictionary key that is not a string or a number", index);
+  }
+
+  // d[k]: dict.get, which gives undefined for a missing key. tsc types the
+  // read as the value type alone, so a use that needs it casts.
+  private dictGet(e: ts.Node, ro: R, key: C.Value, objTs: ts.Type, elem: ts.Type, seq: Seq): R {
+    const ch = this.checker;
+    const here = ch.getTypeAtLocation(e);
+    const v = this.primCall("dict.get", [this.types.ty(elem)], [this.use(ro, objTs, seq), key], seq);
+    const decl = [...members(elem), ch.getUndefinedType()];
+    const r: R = { v, decl };
+    if (!decl.every((m) => ch.isTypeAssignableTo(m, here))) {
+      r.narrow = here;
+      r.entry = this.ctx.report.narrowText(e, `${ch.typeToString(elem)} | undefined`, ch.typeToString(here));
+    }
+    return r;
+  }
+
+  // The keys o[k] can read when k's type is a union of string literals, each
+  // a field of o's type: { a: 1, b: 2 }[k] with k: "a" | "b".
+  private knownKeys(index: ts.Expression, objTs: ts.Type): string[] | undefined {
+    const ch = this.checker;
+    const kt = ch.getTypeAtLocation(index);
+    const keys: string[] = [];
+    for (const m of members(kt)) {
+      if (!(m.flags & ts.TypeFlags.StringLiteral)) return undefined;
+      const key = (m as ts.StringLiteralType).value;
+      const prop = ch.getPropertyOfType(objTs, key);
+      if (!prop || prop.flags & ts.SymbolFlags.Method) return undefined;
+      keys.push(key);
+    }
+    return keys.length ? keys : undefined;
+  }
+
+  // o[k] with k one of known keys: a match on k, each arm reading its field.
+  private keyedRead(e: ts.Node, ro: R, key: R, keys: string[], seq: Seq): R {
+    const ch = this.checker;
+    const here = ch.getTypeAtLocation(e);
+    const t = this.fresh.temp("t");
+    seq.named(t, {
+      e: "match", v: key.v,
+      arms: keys.map((k) => {
+        const s2 = new Seq(this.fresh);
+        const recv = this.receiver(ro, k, s2);
+        const v = s2.bind({ e: "read", v: recv.value, key: C.name(k) });
+        return { p: { p: "type", ty: { t: "lit", str: k } } as C.Pattern, body: s2.done(C.val(v)) };
+      }),
+    });
+    return { v: C.v(t), decl: members(here) };
   }
 
   // a[i] with a and i already evaluated.
@@ -2480,7 +2637,14 @@ class FunctionTranslator {
       },
       cheap: false,
     });
-    const giveLeft = operand(left, leftR), giveRight = operand(e.right);
+    // Where the left operand is returned, the test has ruled out null and
+    // undefined (for ?? and for a truthy ||), and the core's match narrows a
+    // bound value, so the front end may drop them too.
+    const nullish = ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Void;
+    const leftKept = leftR && op !== K.AmpersandAmpersandToken
+      ? { v: leftR.v, decl: leftR.decl.filter((m) => !(m.flags & nullish)), narrow: leftR.narrow, entry: leftR.entry }
+      : leftR;
+    const giveLeft = operand(left, leftKept), giveRight = operand(e.right);
     const t = this.fresh.temp("t");
     const body = this.inside(this.types.ty(resTs), () => {
       if (op === K.QuestionQuestionToken) {
@@ -2568,6 +2732,15 @@ class FunctionTranslator {
       if (ts.isGetAccessor(p) || ts.isSetAccessor(p)) throw new Unsupported("getter or setter", p);
       throw new Unsupported("spread or computed key in an object literal", p);
     });
+    const d = dictInfo(ch, target);
+    if (d) {
+      // Built as a dictionary: an empty one, then each entry set in order.
+      const elemTy = this.types.ty(d.type);
+      const values = evaluated.map(({ r }) => this.use(r, d.type, seq));
+      const dv = this.primCall("dict.empty", [elemTy], [], seq);
+      evaluated.forEach(({ name }, i) => seq.named("_", this.primApp("dict.set", [elemTy], [dv, { v: "str", s: name }, values[i]], seq)));
+      return { v: dv, decl: [target] };
+    }
     const given = new Set(evaluated.map((x) => x.name));
     const fields: C.Init[] = evaluated.map(({ name, r, node }) => {
       const prop = ch.getPropertyOfType(target, name);
@@ -2681,6 +2854,7 @@ class FunctionTranslator {
   private primApp(name: string, tys: C.Ty[], args: C.Value[], seq: Seq): C.Expr {
     if (!this.ctx.prims.has(name)) this.ctx.prims.set(name, PRIMS[name]);
     if (name.startsWith("array.")) { this.types.library("Array"); this.types.library("ReadonlyArray"); }
+    if (name.startsWith("dict.")) { this.types.library("Dict"); this.types.library("ReadonlyDict"); }
     const f = tys.length ? seq.bind({ e: "tapp", v: C.v(name), tys }) : C.v(name);
     return C.app(f, args);
   }

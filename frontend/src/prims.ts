@@ -9,6 +9,8 @@ export interface PrimSig { tparams?: string[]; params: C.Ty[]; rest?: C.Ty; ret:
 const F = C.float, S = C.str, B = C.bool, T = C.top, U = C.undefinedTy;
 const a = C.tvar("a"), b = C.tvar("b");
 const arr = (t: C.Ty) => C.pred("Array", [t]);
+const dict = (t: C.Ty) => C.pred("Dict", [t]);
+const rdict = (t: C.Ty) => C.pred("ReadonlyDict", [t]);
 const ro = (t: C.Ty) => C.pred("ReadonlyArray", [t]);
 const fn = (params: C.Ty[], ret: C.Ty): C.Ty => ({ t: "arrow", params, ret });
 const sig = (params: C.Ty[], ret: C.Ty): PrimSig => ({ params, ret });
@@ -57,6 +59,11 @@ export const PRIMS: Record<string, PrimSig> = {
   "array.join": poly(["a"], [ro(a), C.or([S, U])], S),
   "array.slice": poly(["a"], [ro(a), C.or([F, U]), C.or([F, U])], arr(a)),
   ...callbackPrims(),
+  // Dictionaries: objects with an index signature, { [k: string]: T }. A
+  // missing key reads as undefined, so get says so; set may add a key.
+  "dict.empty": poly(["a"], [], dict(a)),
+  "dict.get": poly(["a"], [rdict(a), S], C.or([a, U])),
+  "dict.set": poly(["a"], [dict(a), S, a], U),
 };
 
 // The array operations that call a function the program passes. JavaScript
@@ -153,6 +160,17 @@ export const LIBRARY_PREDS: Record<string, { params: string[]; ty: C.Ty }> = {
   Array: {
     params: ["a"],
     ty: C.and([{ t: "token", tok: "Array" }, { t: "row", open: true, fields: [{ key: C.name("%elem"), mode: "mut", ty: a }, ...arrayProtocols(a)] }]),
+  },
+  // A dictionary, as main_named translates Python's dict: an opaque library
+  // type, with a phantom field for its value type, mut, so Dict is
+  // invariant; ReadonlyDict's is a read-only view, so it is covariant.
+  Dict: {
+    params: ["a"],
+    ty: C.and([{ t: "token", tok: "Dict" }, { t: "row", open: true, fields: [{ key: C.name("%elem"), mode: "mut", ty: a }] }]),
+  },
+  ReadonlyDict: {
+    params: ["a"],
+    ty: C.and([{ t: "token", tok: "Dict" }, { t: "row", open: true, fields: [{ key: C.name("%elem"), mode: "ro", ty: a }] }]),
   },
   ReadonlyArray: {
     params: ["a"],
