@@ -62,7 +62,7 @@ export interface Src { file: string; line: number }
 
 export type Decl =
   | { d: "pred"; name: string; params?: string[]; ty: Ty }
-  | { d: "prim"; name: string; tparams?: string[]; params: Ty[]; rest?: Ty; ret: Ty }
+  | { d: "prim"; name: string; tparams?: string[]; params: Ty[]; rest?: Ty; ret: Ty; js?: string }
   | { d: "global"; name: string; ty: Ty; src: Src }
   | { d: "fun"; name: string; lam: Lam; src: Src }
   | { d: "skipped"; name: string; ty?: Ty; reason: string; src: Src };
@@ -91,6 +91,8 @@ export const teToken = "TE";
 // Everything but a tracked exception: main_named's translation of Python's
 // Any (App. C.6), used here for any and unknown.
 export const notTE: Ty = { t: "not", a: { t: "token", tok: "TE" } };
+// The shared token "" of anonymous rows: objects, tuples, and class instances.
+export const anon: Ty = { t: "token", tok: "" };
 // A cell, {mut contents: T}: a reassigned local a closure captures, or a global.
 export const contents = "contents";
 

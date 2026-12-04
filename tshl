@@ -8,9 +8,13 @@
 #   ./tshl translate file.ts    translate to the core and print it
 #                               (a tsconfig.json translates a whole project)
 #   ./tshl report file.ts       what was translated, skipped, and cast
-#   ./tshl test-frontend        the front end's golden tests
+#   ./tshl js file.ts           translate, then print the core as JavaScript
+#   ./tshl run file.ts          translate, then run that JavaScript with node
+#   ./tshl diff [file.ts ...]   run the original and the translation side by
+#                               side (frontend/test/run without files)
+#   ./tshl test-frontend        the front end's golden and differential tests
 #
-# translate, report, and test-frontend need the front end built once:
+# Everything but check, parse, and bench needs the front end built once:
 #   (cd frontend && npm install && npm run build)
 #
 # Any other argument is passed straight through to the binary.
@@ -28,6 +32,11 @@ case "$1" in
               json=$(node "$root/frontend/dist/main.js" "$@") || exit $?
               printf '%s\n' "$json" | exec "$bin" core - ;;
   report)     shift; exec node "$root/frontend/dist/main.js" --report "$@" ;;
+  js|run)     cmd=$1; shift
+              json=$(node "$root/frontend/dist/main.js" "$@") || exit $?
+              if [ "$cmd" = js ]; then printf '%s\n' "$json" | exec "$bin" js -; fi
+              printf '%s\n' "$json" | "$bin" js - | exec node - ;;
+  diff)       shift; exec sh "$root/frontend/test/diff.sh" "$@" ;;
   test-frontend)
               exec sh "$root/frontend/test/run.sh" ;;
   check|check-string|parse|parse-string)

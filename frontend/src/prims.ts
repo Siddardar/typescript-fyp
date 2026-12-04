@@ -4,7 +4,9 @@
 
 import * as C from "./core";
 
-export interface PrimSig { tparams?: string[]; params: C.Ty[]; rest?: C.Ty; ret: C.Ty }
+// A primitive's signature, and its JavaScript implementation, which the
+// printer (lib/coreJs.ml) emits as it is. Both are trusted.
+export interface PrimSig { tparams?: string[]; params: C.Ty[]; rest?: C.Ty; ret: C.Ty; js?: string }
 
 const F = C.float, S = C.str, B = C.bool, T = C.top, U = C.undefinedTy;
 const a = C.tvar("a"), b = C.tvar("b");
@@ -17,7 +19,7 @@ const sig = (params: C.Ty[], ret: C.Ty): PrimSig => ({ params, ret });
 const poly = (tparams: string[], params: C.Ty[], ret: C.Ty, rest?: C.Ty): PrimSig =>
   rest ? { tparams, params, rest, ret } : { tparams, params, ret };
 
-export const PRIMS: Record<string, PrimSig> = {
+const PRIMS_RAW: Record<string, PrimSig> = {
   "console.log": { params: [], rest: T, ret: U },
   "num.add": sig([F, F], F),
   "num.sub": sig([F, F], F),
@@ -76,12 +78,14 @@ export const PRIMS: Record<string, PrimSig> = {
 function callbackPrims(): Record<string, PrimSig> {
   const ops: [string, string[], (cb: C.Ty) => C.Ty[], (ret: C.Ty) => C.Ty, C.Ty][] = [
     ["map", ["a", "b"], (cb) => [cb], () => arr(b), b],
-    ["filter", ["a"], (cb) => [cb], () => arr(a), B],
+    // A predicate's result is tested for truthiness, so it may be any value,
+    // as TypeScript's (value: T) => unknown says.
+    ["filter", ["a"], (cb) => [cb], () => arr(a), C.notTE],
     ["forEach", ["a"], (cb) => [cb], () => U, T],
-    ["some", ["a"], (cb) => [cb], () => B, B],
-    ["every", ["a"], (cb) => [cb], () => B, B],
-    ["find", ["a"], (cb) => [cb], () => C.or([a, U]), B],
-    ["findIndex", ["a"], (cb) => [cb], () => F, B],
+    ["some", ["a"], (cb) => [cb], () => B, C.notTE],
+    ["every", ["a"], (cb) => [cb], () => B, C.notTE],
+    ["find", ["a"], (cb) => [cb], () => C.or([a, U]), C.notTE],
+    ["findIndex", ["a"], (cb) => [cb], () => F, C.notTE],
   ];
   const out: Record<string, PrimSig> = {};
   for (const [m, tparams, rest, result, cbRet] of ops) {
@@ -96,6 +100,55 @@ function callbackPrims(): Record<string, PrimSig> {
   }
   return out;
 }
+
+// How each primitive runs. A callback primitive of any arity runs the same
+// way: JavaScript passes the element, index, and array, and a function that
+// takes fewer ignores the rest.
+const JS: Record<string, string> = {
+  "console.log": "(...a) => console.log(...a)",
+  "num.add": "(a, b) => a + b",
+  "num.sub": "(a, b) => a - b",
+  "num.mul": "(a, b) => a * b",
+  "num.div": "(a, b) => a / b",
+  "num.mod": "(a, b) => a % b",
+  "num.neg": "(a) => -a",
+  "num.lt": "(a, b) => a < b",
+  "num.le": "(a, b) => a <= b",
+  "num.gt": "(a, b) => a > b",
+  "num.ge": "(a, b) => a >= b",
+  "str.concat": "(a, b) => a + b",
+  "prim.eq": "(a, b) => a === b",
+  "prim.neq": "(a, b) => a !== b",
+  "bool.not": "(a) => !a",
+  "prim.typeof": "(a) => typeof a",
+  "prim.truthy": "(a) => !!a",
+  "str.length": "(s) => s.length",
+  "str.toUpperCase": "(s) => s.toUpperCase()",
+  "str.toLowerCase": "(s) => s.toLowerCase()",
+  "str.trim": "(s) => s.trim()",
+  "num.toFixed": "(n, d) => n.toFixed(d)",
+  "String": "(v) => String(v)",
+  "Number": "(v) => Number(v)",
+  "array.of": "(...xs) => xs",
+  "array.get": "(a, i) => a[i]",
+  "array.set": "(a, i, v) => { a[i] = v; }",
+  "array.length": "(a) => a.length",
+  "array.push": "(a, ...xs) => a.push(...xs)",
+  "array.pop": "(a) => a.pop()",
+  "array.indexOf": "(a, x) => a.indexOf(x)",
+  "array.includes": "(a, x) => a.includes(x)",
+  "array.join": "(a, s) => a.join(s)",
+  "array.slice": "(a, s, e) => a.slice(s, e)",
+  "dict.empty": "() => ({})",
+  "dict.get": "(d, k) => d[k]",
+  "dict.set": "(d, k, v) => { d[k] = v; }",
+};
+for (const m of ["map", "filter", "forEach", "some", "every", "find", "findIndex"])
+  for (const suffix of ["", "/0", "/2", "/3"]) JS[`array.${m}${suffix}`] = `(a, f) => a.${m}(f)`;
+
+export const PRIMS: Record<string, PrimSig> = Object.fromEntries(
+  Object.entries(PRIMS_RAW).map(([name, sig]) => [name, { ...sig, js: JS[name] }]),
+);
 
 // Methods called on a primitive receiver, by the receiver's type.
 export const STRING_METHODS: Record<string, string> = {

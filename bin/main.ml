@@ -6,6 +6,8 @@ let usage () =
   prerr_endline "       main parse <file>        print the parsed AST";
   prerr_endline "       main parse-string <text>";
   prerr_endline "       main core <file.json | ->   read a translated program, check it is well formed, print it";
+  prerr_endline "       main js <file.json | ->     type-check a translated program, then print it as JavaScript";
+  prerr_endline "       main typecheck <file.json | ->   type-check a translated program in the core";
   exit 1
 
 let parse show f arg =
@@ -46,9 +48,51 @@ let core path =
           List.iter (fun e -> prerr_endline ("ill-formed: " ^ e)) errors;
           exit 1)
 
+(* A translated program as JavaScript, for running it next to the original.
+   Only a program the core checker accepts is printed: what it runs is what
+   was checked, with a run-time test wherever the core has a cast. *)
+let js path =
+  let read () = if path = "-" then CoreJson.of_string (In_channel.input_all stdin) else CoreJson.of_file path in
+  match read () with
+  | exception CoreJson.Malformed msg ->
+      prerr_endline ("malformed core: " ^ msg);
+      exit 1
+  | prog -> (
+      match List.filter_map (fun (r : CoreCheck.result) -> Option.map (fun m -> (r.name, m)) r.error) (CoreCheck.program prog) with
+      | [] -> print_string (CoreJs.program prog)
+      | errors ->
+          List.iter (fun (name, msg) -> prerr_endline ("type error in " ^ name ^ ": " ^ msg)) errors;
+          prerr_endline "not printed: the core checker refused the program";
+          exit 1)
+
+(* A translated program, type-checked in the core: one line for each
+   function, then a count. *)
+let typecheck path =
+  let read () = if path = "-" then CoreJson.of_string (In_channel.input_all stdin) else CoreJson.of_file path in
+  match read () with
+  | exception CoreJson.Malformed msg ->
+      prerr_endline ("malformed core: " ^ msg);
+      exit 1
+  | prog ->
+      let results = CoreCheck.program prog in
+      let where (r : CoreCheck.result) =
+        match r.src with Some s -> Printf.sprintf " (%s:%d)" s.file s.line | None -> ""
+      in
+      List.iter
+        (fun (r : CoreCheck.result) ->
+          match r.error with
+          | None -> Printf.printf "ok     %s\n" r.name
+          | Some msg -> Printf.printf "error  %s%s: %s\n" r.name (where r) msg)
+        results;
+      let bad = List.length (List.filter (fun (r : CoreCheck.result) -> r.error <> None) results) in
+      Printf.printf "%d of %d functions type-check\n" (List.length results - bad) (List.length results);
+      if bad > 0 then exit 1
+
 let () =
   match Array.to_list Sys.argv with
+  | _ :: "typecheck" :: path :: _ -> typecheck path
   | _ :: "core" :: path :: _ -> core path
+  | _ :: "js" :: path :: _ -> js path
   | _ :: "check" :: path :: _ -> check Parser.of_file path
   | _ :: "check-string" :: text :: _ -> check Parser.of_string text
   | _ :: "parse" :: path :: _ -> parse Ast.show_program Parser.of_file path

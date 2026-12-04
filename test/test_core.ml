@@ -156,6 +156,31 @@ let () =
     (errors {|{"decls":[{"d":"global","name":"g","ty":{"t":"top"},"src":{"file":"a","line":1}},
       {"d":"fun","name":"f","src":{"file":"a","line":2},"lam":{"v":"lam","params":[],"ret":{"t":"top"},"body":{"e":"read","v":{"v":"var","x":"g"},"key":{"name":"contents"}}}}]}|} = [])
 
+(* The JavaScript printer (goal 2). Running programs is test/diff.sh's job;
+   these pin the names and value forms it relies on. *)
+let () =
+  check "mangles core names into JavaScript names"
+    (CoreJs.mangle "main%file" = "v_main$pfile" && CoreJs.mangle "str.concat" = "v_str$dconcat"
+     && CoreJs.mangle "a$b" = "v_a$$b" && CoreJs.mangle "%t1" = "v_$pt1");
+  check "mangled names of different core names differ"
+    (CoreJs.mangle "a.b" <> CoreJs.mangle "a%b" && CoreJs.mangle "a$d" <> CoreJs.mangle "a.d");
+  let js = CoreJs.program (read (fn {|{"e":"new","tok":"Box","fields":[{"key":{"name":"v"},"mode":"mut","ty":{"t":"top"},"v":{"v":"var","x":"p"}}]}|})) in
+  check "prints a tagged row with its tag" (contains js {|__row("Box", [["v", v_p]])|});
+  let js = CoreJs.program (read (fn {|{"e":"new","tok":"Nil","fields":[]}|})) in
+  check "prints a token's own row as the shared token value" (contains js {|__tok("Nil")|});
+  let js = CoreJs.program (read (fn {|{"e":"raise","tracked":true,"v":{"v":"var","x":"p"}}|})) in
+  check "prints a tracked raise as a throw of __TE" (contains js "throw new __TE(v_p)");
+  let js = CoreJs.program (read (fn {|{"e":"cast","ty":{"t":"base","b":"Str"},"v":{"v":"var","x":"p"}}|})) in
+  check "prints a cast as its own test" (contains js {|if (!(typeof v_p === "string")) throw new CastError("cast to Str failed");|});
+  let js =
+    CoreJs.program
+      (read (fn {|{"e":"match","v":{"v":"var","x":"p"},"arms":[
+        {"p":{"p":"type","ty":{"t":"token","tok":"Null"}},"body":{"e":"val","v":{"v":"num","n":0}}},
+        {"p":{"p":"wild"},"body":{"e":"val","v":{"v":"num","n":1}}}]}|}))
+  in
+  check "prints a pattern as its own test" (contains js "if (v_p === null) {");
+  check "prints no type interpreter" (not (contains js "__is"))
+
 let () =
   Printf.printf "core: %d/%d passed\n" (!total - !failures) !total;
   if !failures > 0 then exit 1

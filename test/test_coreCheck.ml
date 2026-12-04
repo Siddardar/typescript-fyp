@@ -1,0 +1,166 @@
+(* The core checker (goal 2): CoreSub's emptiness test and subtyping over the
+   core's types, and CoreCheck's typing rules. Each test names the rule or
+   definition of main_named it pins. *)
+
+open Ts_hoare_logic
+open Core
+
+let failures = ref 0
+let total = ref 0
+
+let check name cond =
+  incr total;
+  if not cond then (
+    incr failures;
+    Printf.printf "FAIL  %s\n" name)
+
+(* --- types ----------------------------------------------------------------- *)
+
+let str = Base Ty.String
+let float = Base Ty.Number
+let lit s = Lit (Ty.LStr s)
+let num n = Lit (Ty.LNum n)
+let tok c = Token (Row.Tok c)
+let anon = Token Row.Anon
+let te = Token te_token
+let field ?(mode = Imm) k ty = { key = Row.Name k; mode; ty }
+let row ?(closed = false) fs = Row { kind = (if closed then Row.Closed else Row.Open); fields = fs }
+let pos i ty = { key = Row.Pos i; mode = Imm; ty }
+
+let preds =
+  [
+    (* pred IntList = Nil | Cons(Float, IntList) *)
+    Pred { name = "List"; params = []; ty = Or (tok "Nil", And (tok "Cons", row ~closed:true [ pos 0 float; pos 1 (Pred ("List", [])) ])) };
+    (* A class, as main_named App. C.4 writes one: a branded row. *)
+    Pred { name = "Dog"; params = []; ty = And (anon, row [ field "is%Dog" (tok "Dog"); field ~mode:Mut "breed" str ]) };
+    Pred { name = "Box"; params = [ "a" ]; ty = row [ field ~mode:Mut "v" (TVar "a") ] };
+  ]
+
+let ctx = CoreSub.make preds
+let sub a b = CoreSub.sub ctx a b
+let empty t = CoreSub.is_empty ctx t
+
+(* --- emptiness and subtyping (Defn. 4.1, 4.2) ------------------------------- *)
+
+let () =
+  check "a literal is below its base type" (sub (lit "a") str);
+  check "two tokens are disjoint" (empty (And (tok "A", tok "B")));
+  check "a token row is not every row" (not (sub (row []) (tok "A")));
+  check "width: more fields is a subtype" (sub (row [ field "a" float; field "b" str ]) (row [ field "a" float ]));
+  check "a closed row is below the open one" (sub (row ~closed:true [ field "a" float ]) (row [ field "a" float ]));
+  check "an open row is not below the closed one" (not (sub (row [ field "a" float ]) (row ~closed:true [ field "a" float ])));
+  check "an immutable field is covariant" (sub (row [ field "a" (lit "x") ]) (row [ field "a" str ]));
+  check "a mut field is invariant" (not (sub (row [ field ~mode:Mut "a" (lit "x") ]) (row [ field ~mode:Mut "a" str ])));
+  check "a mut field equals itself" (sub (row [ field ~mode:Mut "a" str ]) (row [ field ~mode:Mut "a" str ]));
+  check "a mut field is below its read-only view" (sub (row [ field ~mode:Mut "a" (lit "x") ]) (row [ field ~mode:Ro "a" str ]));
+  check "an immutable field is below the read-only view" (sub (row [ field "a" (lit "x") ]) (row [ field ~mode:Ro "a" str ]));
+  check "a mut field is not an immutable one" (not (sub (row [ field ~mode:Mut "a" str ]) (row [ field "a" str ])));
+  check "the read-only view is not a mut field" (not (sub (row [ field ~mode:Ro "a" str ]) (row [ field ~mode:Mut "a" str ])));
+  (* Rule 5.1: a test of a mut field's contents splits nothing. *)
+  check "a pattern on a mut field's contents leaves the mut type whole"
+    (not (empty (And (row [ field ~mode:Mut "a" (Or (str, float)) ], Not (row [ field ~mode:Ro "a" str ])))));
+  check "null has no fields (D2)" (empty (And (null_ty, row [ field "a" Top ])));
+  check "null is a bare row" (sub null_ty (row []));
+  check "a function type is never empty" (not (empty (Arrow ([ str ], Bot))));
+  check "arrows: contravariant parameters" (sub (Arrow ([ str ], float)) (Arrow ([ lit "x" ], float)));
+  check "arrows: covariant results" (sub (Arrow ([ str ], num 1.)) (Arrow ([ str ], float)));
+  check "an arrow with fewer parameters takes more arguments" (sub (Arrow ([], float)) (Arrow ([ str ], float)));
+  check "a tuple is a closed row tagged \"\" (Prop. 4.4(4))"
+    (sub (And (anon, row ~closed:true [ pos 0 str ])) (And (anon, row [ pos 0 str ])));
+  check "a row tagged \"\" is no TE row" (empty (And (And (anon, row []), te)))
+
+(* --- predicates (Defn. 4.5, 4.6) -------------------------------------------- *)
+
+let () =
+  let list : ty = Pred ("List", []) in
+  check "Nil is a List" (sub (tok "Nil") list);
+  check "a Cons of a Nil is a List" (sub (And (tok "Cons", row ~closed:true [ pos 0 float; pos 1 (tok "Nil") ])) list);
+  check "a List is Nil or a Cons" (sub list (Or (tok "Nil", tok "Cons")));
+  check "a List is not always Nil" (not (sub list (tok "Nil")));
+  check "a List equals its unfolding" (sub list (Or (tok "Nil", And (tok "Cons", row ~closed:true [ pos 0 float; pos 1 list ]))));
+  check "a parametric pred instantiates" (sub (Pred ("Box", [ str ])) (row [ field ~mode:Mut "v" str ]));
+  check "a parametric pred is invariant through a mut field" (not (sub (Pred ("Box", [ lit "x" ])) (Pred ("Box", [ str ]))))
+
+(* --- type variables ------------------------------------------------------- *)
+
+let () =
+  let a = TVar "a" in
+  check "'a is below itself" (sub a a);
+  check "'a is below Top" (sub a Top);
+  check "'a is not below another type" (not (sub a str));
+  check "nothing but Bot is below 'a" (not (sub str a) && sub Bot a);
+  check "'a is no TE row" (empty (And (a, te)));
+  check "forall is congruent" (sub (Forall ([ "a" ], Arrow ([ a ], a))) (Forall ([ "b" ], Arrow ([ TVar "b" ], Top))));
+  check "no instantiation across forall" (not (sub (Forall ([ "a" ], Arrow ([ a ], a))) (Arrow ([ Top ], Top))))
+
+(* --- typing rules (Fig. 4, App. D.4) -------------------------------------- *)
+
+let fn ?(tparams = []) params ret body = Fun { name = "f"; src = { file = "t.ts"; line = 1 }; lam = { tparams; params; ret; body } }
+let result decls = match List.rev (CoreCheck.program (preds @ decls)) with r :: _ -> r.CoreCheck.error | [] -> Some "no function"
+let ok decls = result decls = None
+(* VERBOSE=1 prints why each refused program was refused. *)
+let refused decls =
+  let r = result decls in
+  (match (r, Sys.getenv_opt "VERBOSE") with Some msg, Some _ -> print_endline ("  refused: " ^ msg) | _ -> ());
+  r <> None
+let v x = Var x
+let new_row inits = New (Row.Anon, List.map (fun (k, mode, ty, value) -> { ikey = Row.Name k; imode = mode; ity = ty; ivalue = value }) inits)
+
+let () =
+  let cell = And (anon, row [ field ~mode:Mut "v" (Or (str, float)) ]) in
+  check "Read synthesizes the field's type" (ok [ fn [ ("c", cell) ] (Or (str, float)) (Read (v "c", Row.Name "v")) ]);
+  check "Read of a missing field is refused" (refused [ fn [ ("c", cell) ] Top (Read (v "c", Row.Name "w")) ]);
+  check "Write checks against the mut type" (ok [ fn [ ("c", cell) ] Top (Write (v "c", Row.Name "v", Num 1.)) ]);
+  check "Write of the wrong type is refused" (refused [ fn [ ("c", cell) ] Top (Write (v "c", Row.Name "v", Bool true)) ]);
+  check "Write to a read-only view is refused"
+    (refused [ fn [ ("c", row [ field ~mode:Ro "v" str ]) ] Top (Write (v "c", Row.Name "v", Str "s")) ]);
+  check "Write to a union whose cases disagree is refused"
+    (refused [ fn [ ("c", Or (row [ field ~mode:Mut "v" str ], row [ field ~mode:Mut "v" float ])) ] Top (Write (v "c", Row.Name "v", Str "s")) ]);
+  check "Row synthesizes a closed row tagged \"\""
+    (ok [ fn [] (And (anon, row ~closed:true [ field "a" float ])) (new_row [ ("a", Imm, float, Num 1.) ]) ]);
+  check "Row checks each value" (refused [ fn [] Top (new_row [ ("a", Imm, float, Str "s") ]) ]);
+  (* Match: exhaustiveness, Remark 4.3(2), and narrowing of the scrutinee,
+     Remark 4.3(4). *)
+  let x = Or (str, float) in
+  check "a match covering the scrutinee is accepted"
+    (ok [ fn [ ("x", x) ] str (Match (v "x", [ (PType str, Val (v "x")); (PType float, Val (Str "n")) ])) ]);
+  check "a match that misses a case is refused" (refused [ fn [ ("x", x) ] str (Match (v "x", [ (PType str, Val (v "x")) ])) ]);
+  check "a match narrows the scrutinee in each arm"
+    (ok [ fn [ ("x", x) ] float (Match (v "x", [ (PType str, Val (Num 0.)); (PWild, Val (v "x")) ])) ]);
+  check "a match on a mut field's contents cannot be exhaustive (Rule 5.1)"
+    (refused
+       [ fn [ ("c", cell) ] Top
+           (Match (v "c", [ (PFields (None, [ (Row.Name "v", PType str) ]), Val Undefined); (PFields (None, [ (Row.Name "v", PType float) ]), Val Undefined) ])) ]);
+  (* Cast: discriminant types only (Corollary 6.5). *)
+  check "a cast narrows" (ok [ fn [ ("x", x) ] str (Cast (str, v "x")) ]);
+  check "a cast to a mut field's type is refused" (refused [ fn [ ("x", Top) ] Top (Cast (row [ field ~mode:Mut "v" str ], v "x")) ]);
+  check "a cast to a function type is refused" (refused [ fn [ ("x", Top) ] Top (Cast (Arrow ([], Top), v "x")) ]);
+  (* Brands: the test of a class's brand narrows to the class (App. C.4). *)
+  let brand = row [ field "is%Dog" (tok "Dog") ] in
+  check "a brand test narrows to the class"
+    (ok [ fn [ ("x", And (anon, row [])) ] str (Let ("d", Cast (brand, v "x"), Read (v "d", Row.Name "breed"))) ]);
+  check "a row with a brand must be in its class"
+    (refused [ fn [] Top (Let ("t", New (Row.Tok "Dog", []), new_row [ ("is%Dog", Imm, tok "Dog", v "t") ])) ]);
+  check "a row with a brand and its class's fields is accepted"
+    (ok [ fn [] Top (Let ("t", New (Row.Tok "Dog", []), new_row [ ("is%Dog", Imm, tok "Dog", v "t"); ("breed", Mut, str, Str "lab") ])) ]);
+  (* Let, Raise-TE, Raise-UE, Leto (App. C.5). *)
+  let te_float = And (te, row ~closed:true [ pos 0 float ]) in
+  check "Let passes a tracked exception on, so the result must admit it"
+    (refused [ fn [] str (Let ("y", RaiseTE (Num 1.), Val (Str "s"))) ]);
+  check "a result that admits the tracked exception is accepted"
+    (ok [ fn [] (Or (str, te_float)) (Let ("y", RaiseTE (Num 1.), Val (Str "s"))) ]);
+  check "an untracked raise is Bot" (ok [ fn [] str (Raise (Str "boom")) ]);
+  check "leto binds the outcome or the caught UE row"
+    (ok
+       [ fn [] (Or (str, Not te)) (Leto ("o", Raise (Str "boom"), Match (v "o", [ (PFields (Some ue_token, [ (Row.Pos 0, PVar "z") ]), Val (v "z")); (PWild, Val (Str "ok")) ]))) ]);
+  (* Inst. *)
+  let id = Fun { name = "id"; src = { file = "t.ts"; line = 1 }; lam = { tparams = [ "a" ]; params = [ ("x", TVar "a") ]; ret = TVar "a"; body = Val (v "x") } } in
+  check "a generic function checks" (ok [ id ]);
+  check "an instantiation applies" (ok [ id; fn [] float (Let ("g", TApp (v "id", [ float ]), App (v "g", [ Num 1. ]))) ]);
+  check "an argument of the wrong type is refused" (refused [ id; fn [] float (Let ("g", TApp (v "id", [ float ]), App (v "g", [ Str "s" ]))) ]);
+  check "a type argument that admits TE is refused" (refused [ id; fn [] Top (Let ("g", TApp (v "id", [ Top ]), Val Undefined)) ]);
+  check "a generic function cannot use 'a as a string" (refused [ fn ~tparams:[ "a" ] [ ("x", TVar "a") ] str (Val (v "x")) ])
+
+let () =
+  Printf.printf "core checker: %d/%d passed\n" (!total - !failures) !total;
+  if !failures > 0 then exit 1

@@ -93,8 +93,10 @@ type src = { file : string; line : int }
 
 type decl =
   | Pred of { name : string; params : string list; ty : ty }
-  | Prim of { name : string; tparams : string list; params : ty list; rest : ty option; ret : ty }
-      (* trusted: a signature with no body, implemented by the runtime *)
+  | Prim of { name : string; tparams : string list; params : ty list; rest : ty option; ret : ty; impl : string option }
+      (* trusted: a signature with no body. [impl] is its JavaScript
+         implementation, written by the front end, which knows whether it is a
+         method, a property read, or a constructor; trusted too *)
   | Global of { name : string; ty : ty; src : src }
       (* a cell, {mut contents: ty}, holding undefined until the program's
          main function initializes it *)

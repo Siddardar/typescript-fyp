@@ -25,7 +25,7 @@ import * as C from "./core";
 import { Fresh, Globals, stem } from "./names";
 import { ARRAY_METHODS, GLOBAL_FUNCTIONS, NUMBER_METHODS, NUMBER_OPS, PRIMS, PrimSig, STRING_METHODS } from "./prims";
 import { NarrowEntry, Report } from "./report";
-import { brand, classMembers, dictInfo, isLibSymbol as fromLibrary, isLibraryClass, members, Types, Unsupported, isReadonly } from "./types";
+import { brand, classMembers, dictInfo, isLibSymbol as fromLibrary, isLibraryClass, members, Types, Unsupported, isReadonly, isClassReadonly } from "./types";
 
 // --- environments --------------------------------------------------------------
 
@@ -205,6 +205,7 @@ export function translateProgram(program: ts.Program, report: Report): C.Program
     const d: C.Decl = { d: "prim", name, params: p.params, ret: p.ret };
     if (p.tparams?.length) d.tparams = p.tparams;
     if (p.rest) d.rest = p.rest;
+    if (p.js) d.js = p.js;
     return d;
   });
   return { decls: [...types.decls(), ...prims, ...cells, ...funs] };
@@ -545,7 +546,7 @@ class FunctionTranslator {
       const inits: C.Init[] = fieldProps.map((p) => ({
         key: C.name(p.name), mode: "imm", ty: this.types.ty(ch.getTypeOfSymbol(p)), v: values.get(p.name) ?? C.undef,
       }));
-      const ret: C.Ty = { t: "row", open: false, fields: inits.map((i) => ({ key: i.key, mode: "imm", ty: i.ty })) };
+      const ret: C.Ty = C.and([C.anon, { t: "row", open: false, fields: inits.map((i) => ({ key: i.key, mode: "imm", ty: i.ty })) }]);
       const lam: C.Lam = { v: "lam", params, ret, body: seq.done({ e: "new", tok: "", fields: inits }) };
       if (m.classTparams.length) lam.tparams = m.classTparams;
       return lam;
@@ -573,14 +574,16 @@ class FunctionTranslator {
     const baseName = this.ctx.globals.typeName(((base as ts.TypeReference).target ?? base).symbol);
     const name = `${baseName}.new${all.length > 1 ? `#${all.indexOf(d)}` : ""}`;
     const rs = superCall!.arguments.map((a) => this.expr(a, env, seq));
-    const b = this.libApply(superCall!, name, d, undefined, [], sig, rs, undefined, env, seq);
+    const ctor = ((base as ts.TypeReference).target ?? base).symbol.name;
+    const js = `(...a) => new globalThis[${JSON.stringify(ctor)}](...a)`;
+    const b = this.libApply(superCall!, name, js, d, undefined, [], sig, rs, undefined, env, seq);
     for (const p of props) {
       const pd = p.declarations?.[0];
       if (!pd || !(p.flags & ts.SymbolFlags.Property)) continue;
       const lib = this.libOf(pd, p.name);
       if (!this.ctx.prims.has(lib.name)) {
         const recvTy = this.libReceiverTy(lib, base, decl);
-        this.ctx.prims.set(lib.name, { params: [recvTy], ret: this.types.ty(ch.getTypeOfSymbol(p)) });
+        this.ctx.prims.set(lib.name, { params: [recvTy], ret: this.types.ty(ch.getTypeOfSymbol(p)), js: `(r) => r[${JSON.stringify(p.name)}]` });
       }
       values.set(p.name, this.primCall(lib.name, [], [b.v], seq));
     }
@@ -612,7 +615,7 @@ class FunctionTranslator {
       for (const p of ch.getPropertiesOfType(m.instance)) {
         const pTs = ch.getTypeOfSymbol(p);
         if (p.flags & ts.SymbolFlags.Property) {
-          inits.push({ key: C.name(p.name), mode: isReadonly(p) ? "imm" : "mut", ty: this.types.ty(pTs), v: seq.bind({ e: "read", v: f, key: C.name(p.name) }) });
+          inits.push({ key: C.name(p.name), mode: isClassReadonly(p) ? "imm" : "mut", ty: this.types.ty(pTs), v: seq.bind({ e: "read", v: f, key: C.name(p.name) }) });
           continue;
         }
         if (!(p.flags & ts.SymbolFlags.Method)) continue;
@@ -1235,7 +1238,7 @@ class FunctionTranslator {
           body: thenFin(() => ({ e: "match", v: C.v(o2), arms: [
             { p: { p: "fields", tok: C.ueToken, fields: [{ key: C.ueKey, p: { p: "var", x: z } }] }, body: { e: "raise", v: C.v(z) } },
             ...teArm(catchKinds, settled.clone(), false),
-            { p: { p: "wild" }, body: after.cont.run(settled.clone()) },
+            ...(this.fallsOff(rest) ? [] : [{ p: { p: "wild" } as C.Pattern, body: after.cont.run(settled.clone()) }]),
           ] })),
         };
       }
@@ -1249,7 +1252,8 @@ class FunctionTranslator {
       });
     }
     arms.push(...teArm(tryKinds, settled.clone(), true));
-    arms.push({ p: { p: "wild" }, body: thenFin(() => after.cont.run(settled.clone())) });
+    // The try block finished normally.
+    if (!this.fallsOff(rest)) arms.push({ p: { p: "wild" }, body: thenFin(() => after.cont.run(settled.clone())) });
     return after.wrap(wrapFin({ e: "leto", x: outcome, rhs: tryBody, body: { e: "match", v: C.v(outcome), arms } }));
   }
 
@@ -1261,11 +1265,12 @@ class FunctionTranslator {
   // Jumps inside a try or catch block: each raises a tracked exception naming
   // itself. Only the kinds the block uses are present.
   private raising(kinds: Set<Jump>): Jumps {
+    // raise_TE v makes the row TE(v) itself (main_named App. C.5), so the
+    // payload is raised as it is.
     const raise = (tok: string, fields: C.Init[]): C.Expr => {
       const seq = new Seq(this.fresh);
       const payload = seq.bind({ e: "new", tok, fields });
-      const row = seq.bind({ e: "new", tok: C.teToken, fields: [{ key: C.ueKey, mode: "imm", ty: this.ctlTy(kinds), v: payload }] });
-      return seq.done({ e: "raise", v: row, tracked: true });
+      return seq.done({ e: "raise", v: payload, tracked: true });
     };
     const out: Jumps = {};
     if (kinds.has("return")) out.ret = (v) => raise("%Return", [{ key: { pos: 0 }, mode: "imm", ty: this.retTy, v }]);
@@ -1361,7 +1366,12 @@ class FunctionTranslator {
   }
 
   private forStmt(s: ts.ForStatement, env: Env, rest: Cont, j: Jumps): C.Expr {
-    const go = (e: Env) => this.loop(s.condition, s.statement, s.incrementor, e, rest, j, false);
+    // for (let i ...) gives each iteration its own i (perIteration below).
+    const init = s.initializer;
+    const perIteration = init && ts.isVariableDeclarationList(init) && init.flags & ts.NodeFlags.Let
+      ? init.declarations.flatMap((d) => bindingNames(d.name)).map((id) => this.symbol(id))
+      : [];
+    const go = (e: Env) => this.loop(s.condition, s.statement, s.incrementor, e, rest, j, false, perIteration);
     if (!s.initializer) return go(env);
     if (ts.isVariableDeclarationList(s.initializer)) {
       const seq = new Seq(this.fresh);
@@ -1379,25 +1389,59 @@ class FunctionTranslator {
   //   in %loop(...)
   //
   // do body while (c) runs the body first, and its continue goes to the test.
+  //
+  // A for loop's let variables are per iteration: JavaScript gives each
+  // iteration a copy, made before the update runs, so a closure created in an
+  // iteration keeps that iteration's value. A variable a closure captures is
+  // a cell (cellsOf); for those, the loop function takes the value and makes
+  // a fresh cell on entry, and the update runs on a fresh copy too.
   private loop(c: ts.Expression | undefined, body: ts.Statement, update: ts.Expression | undefined,
-    env: Env, rest: Cont, j: Jumps, doWhile: boolean): C.Expr {
+    env: Env, rest: Cont, j: Jumps, doWhile: boolean, perIteration: ts.Symbol[] = []): C.Expr {
     const assigned = this.assignedLocals([c, body, update], env);
-    const args = (e: Env) => assigned.map((sym) => C.v(e.locals.get(sym)!.core));
+    const copied = perIteration.filter((sym) => env.locals.get(sym)?.cell);
     const after = this.afterFunction(assigned, env, rest);
     const loopName = this.fresh.temp("loop");
     const l = this.entryEnv(assigned, env);
     // Each iteration may follow writes from the last one, so no snapshot from
     // before the loop is trusted inside it.
     l.env.snaps = [];
-    const again: Cont = { run: (e) => C.app(C.v(loopName), args(e)), cheap: true };
+    // The call to the next iteration: the copied cells' values, then the
+    // assigned locals.
+    const callLoop = (e: Env): C.Expr => {
+      const s2 = new Seq(this.fresh);
+      const vals = copied.map((sym) => s2.bind({ e: "read", v: C.v(e.locals.get(sym)!.core), key: C.name(C.contents) }));
+      return s2.done(C.app(C.v(loopName), [...vals, ...assigned.map((sym) => C.v(e.locals.get(sym)!.core))]));
+    };
+    const fresh = (e: Env, s2: Seq): Env => {
+      const e2 = e.clone();
+      for (const sym of copied) {
+        const v = s2.bind({ e: "read", v: C.v(e.locals.get(sym)!.core), key: C.name(C.contents) });
+        const cell = this.fresh.local(sym.name);
+        s2.named(cell, this.newCell(sym, v));
+        e2.locals.set(sym, { core: cell, known: this.localTypes(sym), cell: true });
+      }
+      e2.afterWrite(C.contents);
+      return e2;
+    };
+    const again: Cont = { run: callLoop, cheap: copied.length === 0 };
     const check: Cont = { run: (e) => this.cond(c!, e, again, after.cont), cheap: false };
-    const next: Cont = doWhile ? check : update ? { run: (e) => this.exprStmt(update, e, again), cheap: false } : again;
+    const next: Cont = doWhile ? check : update
+      ? { run: (e) => { const s2 = new Seq(this.fresh); const e2 = fresh(e, s2); return s2.done(this.exprStmt(update, e2, again)); }, cheap: false }
+      : again;
+    const valueParams = copied.map((sym) => ({ sym, x: this.fresh.temp("v"), ty: this.types.ty(this.checker.getTypeOfSymbol(sym)) }));
+    const entry = new Seq(this.fresh);
+    for (const p of valueParams) {
+      const cell = this.fresh.local(p.sym.name);
+      entry.named(cell, this.newCell(p.sym, C.v(p.x)));
+      l.env.locals.set(p.sym, { core: cell, known: this.localTypes(p.sym), cell: true });
+    }
     const jumps = this.loopJumps(j, after.cont, next);
     const iterate: Cont = { run: (e) => this.stmt(body, e, next, jumps), cheap: false };
-    const lamBody = c && !doWhile ? this.cond(c, l.env, iterate, after.cont) : iterate.run(l.env);
-    const lam: C.Lam = { v: "lam", params: l.params, ret: this.resultTy, body: lamBody };
-    const ty: C.Ty = { t: "arrow", params: l.params.map((p) => p.ty), ret: this.resultTy };
-    return after.wrap({ e: "letrec", binds: [{ x: loopName, ty, lam }], body: C.app(C.v(loopName), args(env)) });
+    const lamBody = entry.done(c && !doWhile ? this.cond(c, l.env, iterate, after.cont) : iterate.run(l.env));
+    const params = [...valueParams.map((p) => ({ x: p.x, ty: p.ty })), ...l.params];
+    const lam: C.Lam = { v: "lam", params, ret: this.resultTy, body: lamBody };
+    const ty: C.Ty = { t: "arrow", params: params.map((p) => p.ty), ret: this.resultTy };
+    return after.wrap({ e: "letrec", binds: [{ x: loopName, ty, lam }], body: callLoop(env) });
   }
 
   // The jumps inside a loop's body: break and continue are the loop's, and a
@@ -1617,14 +1661,18 @@ class FunctionTranslator {
     // The pattern arm is where the test holds; for !== that is the false branch.
     const [hit, miss] = test.negate ? [onFalse, onTrue] : [onTrue, onFalse];
     const arms: { p: C.Pattern; body: C.Expr }[] = [{ p: { p: "type", ty: pattern }, body: hit.run(yes) }];
-    // A miss that would fall off the end of a function whose result excludes
-    // undefined gets no arm: "except at the end of a function whose result
-    // excludes None, where exhaustiveness decides" (main_named Sec. 7.3).
-    // The core then accepts the match only if it can prove the arm dead.
-    const ch = this.checker;
-    const fallsOff = miss.end && this.resultTy === this.retTy && !ch.isTypeAssignableTo(ch.getUndefinedType(), this.retTs);
-    if (!fallsOff) arms.push({ p: { p: "wild" }, body: miss.run(no) });
+    if (!this.fallsOff(miss)) arms.push({ p: { p: "wild" }, body: miss.run(no) });
     return seq.done({ e: "match", v: value, arms });
+  }
+
+  // Whether continuing with k falls off the end of a function whose result
+  // excludes undefined. Such a path gets no arm: "except at the end of a
+  // function whose result excludes None, where exhaustiveness decides"
+  // (main_named Sec. 7.3). tsc has proved the path is never taken, and the
+  // core accepts the match only if it can prove the same.
+  private fallsOff(k: Cont): boolean {
+    const ch = this.checker;
+    return !!k.end && this.resultTy === this.retTy && !ch.isTypeAssignableTo(ch.getUndefinedType(), this.retTs);
   }
 
   private share(k: Cont, env: Env, condition: ts.Expression): [(x: C.Expr) => C.Expr, Cont] {
@@ -1735,7 +1783,8 @@ class FunctionTranslator {
         const isObj = (m: ts.Type) => !!(m.flags & ts.TypeFlags.Null)
           || (!!(m.flags & ts.TypeFlags.Object) && m.getCallSignatures().length === 0);
         return {
-          ty: C.or([C.anyRow, C.nullTy]),
+          // Every row but undefined's, which is bare (D2); null's is one.
+          ty: C.and([C.anyRow, C.not(C.undefinedTy)]),
           split: (m) => (isObj(m) ? [[m], []] : m.flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Any) ? [[m], [m]] : [[], [m]]),
         };
       }
@@ -1771,7 +1820,9 @@ class FunctionTranslator {
       const local = sym && env.locals.get(sym);
       const prop = ch.getSymbolAtLocation(x.name);
       const lits = test.lits;
-      if (sym && local && !local.cell && prop && isReadonly(prop) && local.known.every(isObjectish)) {
+      // Only an immutable field narrows its object: a class's readonly field.
+      // Any other readonly field is a view, which an alias may write.
+      if (sym && local && !local.cell && prop && isClassReadonly(prop) && local.known.every(isObjectish)) {
         const f = x.name.text;
         const pattern: C.Ty = { t: "row", open: true, fields: [{ key: C.name(f), mode: "imm", ty: test.pattern }] };
         const split = (m: ts.Type): [ts.Type[], ts.Type[]] => {
@@ -2151,11 +2202,14 @@ class FunctionTranslator {
     } else if (ro.entry && ro.entry.how === "pending") {
       ro.entry.how = "no cast needed";
     }
-    const opaque = ro.shallow || view.some((m) => m.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown));
+    // Known only as any or unknown, before a cast or after: a cast to an
+    // object type tests its tag, not its fields.
+    const unknownish = (m: ts.Type) => m.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown);
+    const opaque = ro.shallow || ro.decl.some(unknownish) || view.some(unknownish);
     const objects = view.filter(isObjectish);
     if (opaque || objects.some((m) => !this.checker.getPropertyOfType(m, f))) {
       if (ro.entry && (ro.entry.how === "pending" || ro.entry.how === "no cast needed")) ro.entry.how = "presence";
-      const has: C.Ty = { t: "row", open: true, fields: [{ key: C.name(f), mode: "ro", ty: C.top }] };
+      const has: C.Ty = { t: "row", open: true, fields: [{ key: C.name(f), mode: "ro", ty: C.notTE }] };
       return { value: seq.bind({ e: "cast", ty: has, v: value }), presence: true };
     }
     return { value, presence: false };
@@ -2332,7 +2386,8 @@ class FunctionTranslator {
     const ownerSym = ch.getSymbolAtLocation(owner.name)!;
     const all = (ownerSym.declarations ?? []).flatMap((x) => (ts.isInterfaceDeclaration(x) ? x.members.filter(ts.isConstructSignatureDeclaration) : []));
     const name = `${callee.text}.new${all.length > 1 ? `#${all.indexOf(d)}` : ""}`;
-    return this.libApply(e, name, d, undefined, [], sig, rs, undefined, env, seq);
+    const js = `(...a) => new globalThis[${JSON.stringify(callee.text)}](...a)`;
+    return this.libApply(e, name, js, d, undefined, [], sig, rs, undefined, env, seq);
   }
 
   // super.m(args), in a method: the parent's implementation, called with this.
@@ -2381,8 +2436,9 @@ class FunctionTranslator {
 
   // A call of a library function or method: the primitive for the overload
   // tsc chose, with the receiver first for a method.
-  private libCall(e: ts.CallExpression, lib: LibMember, recvExpr: ts.Expression | undefined, sig: ts.Signature,
+  private libCall(e: ts.CallExpression, lib: LibMember, recvExpr: ts.Expression | undefined, sig0: ts.Signature,
     env: Env, seq: Seq): R {
+    const sig = this.plainOverload(e, lib, sig0);
     const d = sig.declaration;
     if (!d || !(ts.isMethodSignature(d) || ts.isFunctionDeclaration(d) || ts.isMethodDeclaration(d)))
       throw new Unsupported(`library call ${lib.name} without a declaration`, e);
@@ -2390,7 +2446,39 @@ class FunctionTranslator {
     const recv = recvExpr && !this.isStaticReceiver(recvExpr) ? recvExpr : undefined;
     const r = recv ? this.expr(recv, env, seq) : undefined;
     const rs = e.arguments.map((a) => this.expr(a, env, seq));
-    return this.libApply(e, name, d, lib, recv ? this.receiverTypeArgs(recv, lib, e) : [], sig, rs, r && recv ? { r, ts: this.checker.getTypeAtLocation(recv) } : undefined, env, seq);
+    // How it runs: a method on its receiver, a member of a library object
+    // such as Math, or a global function.
+    const callee = skipParens(e.expression);
+    const member = JSON.stringify(ts.isPropertyAccessExpression(callee) ? callee.name.text : callee.getText());
+    const js = recv ? `(r, ...a) => r[${member}](...a)`
+      : recvExpr ? `(...a) => globalThis[${JSON.stringify(skipParens(recvExpr).getText())}][${member}](...a)`
+        : `(...a) => globalThis[${member}](...a)`;
+    return this.libApply(e, name, js, d, lib, recv ? this.receiverTypeArgs(recv, lib, e) : [], sig, rs, r && recv ? { r, ts: this.checker.getTypeAtLocation(recv) } : undefined, env, seq);
+  }
+
+  // tsc tries a merged interface's later declarations first, so it resolves
+  // s.replace(/x/g, "y") to the overload from lib.es2015.symbol.wellknown,
+  // whose parameter is an object with a [Symbol.replace] method. A library
+  // class is opaque in the core, with no such field, so the first overload
+  // whose parameters accept the arguments as they are is used instead, when
+  // there is one: replace(searchValue: string | RegExp, ...).
+  private plainOverload(e: ts.CallExpression, lib: LibMember, sig: ts.Signature): ts.Signature {
+    const ch = this.checker;
+    const symbolic = (t: ts.Type) => {
+      const props = ch.getPropertiesOfType(t);
+      return props.length > 0 && props.every((p) => p.escapedName.toString().startsWith("__@"));
+    };
+    if (!sig.getParameters().some((p) => symbolic(ch.getTypeOfSymbol(p)))) return sig;
+    const args = e.arguments.map((a) => ch.getTypeAtLocation(a));
+    for (const o of lib.overloads) {
+      if (!ts.isMethodSignature(o) && !ts.isFunctionDeclaration(o) && !ts.isMethodDeclaration(o)) continue;
+      const s = ch.getSignatureFromDeclaration(o);
+      if (!s || s.typeParameters?.length) continue;
+      const ps = s.getParameters();
+      if (args.length > ps.length || ps.some((p) => symbolic(ch.getTypeOfSymbol(p)))) continue;
+      if (args.every((a, i) => ch.isTypeAssignableTo(a, ch.getTypeOfSymbol(ps[i])))) return s;
+    }
+    return sig;
   }
 
   // A read of a library property: a getter primitive, Map.size, taking the
@@ -2404,7 +2492,9 @@ class FunctionTranslator {
     const declared = ch.getTypeOfSymbol(ch.getSymbolAtLocation(d.name)!);
     if (!this.ctx.prims.has(lib.name)) {
       const ret = this.types.withThis(recvTy ?? C.top, () => this.types.ty(declared));
-      this.ctx.prims.set(lib.name, { tparams: isStatic ? [] : lib.ownerParams, params: recvTy ? [recvTy] : [], ret });
+      const member = JSON.stringify(e.name.text);
+      const js = isStatic ? `() => globalThis[${JSON.stringify(skipParens(e.expression).getText())}][${member}]` : `(r) => r[${member}]`;
+      this.ctx.prims.set(lib.name, { tparams: isStatic ? [] : lib.ownerParams, params: recvTy ? [recvTy] : [], ret, js });
     }
     const args: C.Value[] = [];
     if (!isStatic) {
@@ -2420,11 +2510,11 @@ class FunctionTranslator {
   // Declare the primitive [name] from its library declaration on first use,
   // and call it. A library function may call back into the program, so the
   // call drops snapshots, as any call does.
-  private libApply(e: ts.Expression, name: string, d: ts.SignatureDeclaration, lib: LibMember | undefined, recvTargs: ts.Type[],
+  private libApply(e: ts.Expression, name: string, js: string, d: ts.SignatureDeclaration, lib: LibMember | undefined, recvTargs: ts.Type[],
     sig: ts.Signature, rs: R[], recv: { r: R; ts: ts.Type } | undefined, env: Env, seq: Seq): R {
     const ch = this.checker;
     const recvTy = recv && lib ? this.libReceiverTy(lib, recv.ts, e) : undefined;
-    if (!this.ctx.prims.has(name)) this.ctx.prims.set(name, this.libSig(d, recvTy, recv && lib ? lib.ownerParams : []));
+    if (!this.ctx.prims.has(name)) this.ctx.prims.set(name, { ...this.libSig(d, recvTy, recv && lib ? lib.ownerParams : []), js });
     const prim = this.ctx.prims.get(name)!;
     const own = ch.getTypeArgumentsForResolvedSignature(sig) ?? [];
     const tys = [...recvTargs, ...own].map((t) => this.types.ty(t));
@@ -2627,7 +2717,10 @@ class FunctionTranslator {
     const left = skipParens(e.left);
     const lt = ch.getTypeAtLocation(left);
     const sym = ts.isIdentifier(left) ? ch.getSymbolAtLocation(left) : undefined;
-    const inPlace = (!!sym && !!env.locals.get(sym) && !env.locals.get(sym)!.cell) || !!this.pathOf(left, env);
+    // A local or a path is tested in place, so the match narrows it. An
+    // optional chain is not a path: it is evaluated once, then tested.
+    const inPlace = (!!sym && !!env.locals.get(sym) && !env.locals.get(sym)!.cell)
+      || (!ts.isOptionalChain(left) && !!this.pathOf(left, env));
     const leftR = inPlace ? undefined : this.bound(this.expr(left, env, seq), seq);
     const operand = (x: ts.Expression, given?: R): Cont => ({
       run: (e2) => {
@@ -2771,10 +2864,13 @@ class FunctionTranslator {
       const fields: C.Init[] = rs.map((r, i) => ({ key: { pos: i }, mode, ty: this.types.ty(elems[i]), v: this.use(r, elems[i], seq) }));
       return { v: seq.bind({ e: "new", tok: "", fields }), decl: [target] };
     }
-    if (!ch.isArrayType(target)) throw new Unsupported(`array literal of type ${ch.typeToString(target)}`, e);
-    const elem = ch.getTypeArguments(target as ts.TypeReference)[0];
+    // Built for a type that is not an array, such as Iterable<number> in
+    // new Set([1, 2]): it is still an array, of its own element type.
+    const arrayTs = ch.isArrayType(target) ? target : ch.getWidenedType(ch.getTypeAtLocation(e));
+    if (!ch.isArrayType(arrayTs)) throw new Unsupported(`array literal of type ${ch.typeToString(target)}`, e);
+    const elem = ch.getTypeArguments(arrayTs as ts.TypeReference)[0];
     const items = rs.map((r) => this.use(r, elem, seq));
-    return { v: this.primCall("array.of", [this.types.ty(elem)], items, seq), decl: [target] };
+    return { v: this.primCall("array.of", [this.types.ty(elem)], items, seq), decl: [arrayTs] };
   }
 
   // The type a literal is built to have: its contextual type, or the one arm
@@ -2813,6 +2909,9 @@ class FunctionTranslator {
       this.ctx.report.anyCasts++;
       return { value: seq.bind({ e: "cast", ty: tag, v: r.v }), known: members(expected).every((m) => !isObjectish(m)) ? members(expected) : [ch.getUnknownType()] };
     }
+    // After a cast that tested only the tag (x as T), the core knows no more of
+    // an object than of an any value.
+    if (r.shallow && !r.narrow) return { value: r.v, known: r.decl.every((m) => !isObjectish(m)) ? r.decl : [ch.getUnknownType()] };
     if (!r.narrow) return { value: r.v, known: r.decl };
     if (r.decl.every((m) => ch.isTypeAssignableTo(m, expected))) {
       if (r.entry && r.entry.how === "pending") r.entry.how = "no cast needed";
@@ -2868,7 +2967,7 @@ class FunctionTranslator {
     while (ts.isPropertyAccessExpression(e)) {
       fields.unshift(e.name.text);
       const prop = this.checker.getSymbolAtLocation(e.name);
-      if (!prop || !isReadonly(prop)) immutable = false;
+      if (!prop || !isClassReadonly(prop)) immutable = false;
       e = skipParens(e.expression);
     }
     if (e.kind === ts.SyntaxKind.ThisKeyword && this.thisBinding && fields.length)

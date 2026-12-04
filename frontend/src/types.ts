@@ -189,7 +189,7 @@ export class Types {
       if (!prop) continue;
       fields.push({ key: C.name(m.name), mode: m.method || m.readonly ? "imm" : "mut", ty: this.ty(ch.getTypeOfSymbol(prop)) });
     }
-    const own: C.Ty = { t: "row", open: true, fields };
+    const own: C.Ty = C.and([C.anon, { t: "row", open: true, fields }]);
     const base = ch.getBaseTypes(declared as ts.InterfaceType)[0];
     return base ? C.and([own, this.ty(base)]) : own;
   }
@@ -210,7 +210,7 @@ export class Types {
       for (const p of params) fields.push({ key: C.name(`%${p.symbol.name}`), mode: "mut", ty: C.tvar(p.symbol.name) });
       const elem = this.iterationElement(target);
       if (elem) fields.push(...protocolBrand("Iterable", this.ty(elem)));
-      return { t: "row", open: true, fields };
+      return C.and([C.anon, { t: "row", open: true, fields }]);
     });
   }
 
@@ -224,7 +224,8 @@ export class Types {
     const args = ch.getTypeArguments(t).slice(0, params.length).map((a) => this.ty(a));
     const name = target.symbol.name;
     return this.named(target.symbol, params.map((p) => p.symbol.name), args, () => {
-      const branded: C.Ty = { t: "row", open: true, fields: protocolBrand(name, C.tvar(params[0].symbol.name)) };
+      // Not tagged "": an array carries the brand too. It is still no TE row.
+      const branded: C.Ty = C.and([C.notTE, { t: "row", open: true, fields: protocolBrand(name, C.tvar(params[0].symbol.name)) }]);
       if (name === "ArrayLike") return branded;  // its structure is an index signature
       return C.or([branded, this.shape(target)]);
     });
@@ -264,15 +265,16 @@ export class Types {
     return { t: "row", open: true, fields: [brand(this.globals.typeName(sym))] };
   }
 
-  // [A, B]: a closed row with positional keys, mutable unless readonly.
+  // [A, B]: a closed row with positional keys, tagged "", mutable, or the
+  // read-only view of one if readonly (see fieldMode).
   private tuple(t: ts.TupleTypeReference): C.Ty {
     const target = t.target;
     if (target.hasRestElement || target.elementFlags.some((f) => f & ts.ElementFlags.Optional))
       throw new Unsupported("tuple with optional or rest elements");
-    const mode: C.Mode = target.readonly ? "imm" : "mut";
+    const mode: C.Mode = target.readonly ? "ro" : "mut";
     const fields = this.checker.getTypeArguments(t).slice(0, target.fixedLength)
       .map((a, i) => ({ key: { pos: i }, mode, ty: this.ty(a) }));
-    return { t: "row", open: false, fields };
+    return C.and([C.anon, { t: "row", open: false, fields }]);
   }
 
   // An object type's structure: a function type, or an open row.
@@ -293,9 +295,14 @@ export class Types {
       return C.pred(name, [this.ty(dict.type)]);
     }
     if (checker.getIndexInfosOfType(t).length > 0) throw new Unsupported("an index signature on numbers or alongside fixed fields");
+    // {} with no fields at all: TypeScript admits every value but null and
+    // undefined, strings and numbers too.
+    if (props.length === 0) return C.and([C.notTE, C.not(C.or([C.nullTy, C.undefinedTy]))]);
     // TypeScript object types are structural: a value with more fields still
-    // fits, so the row is open.
-    return { t: "row", open: true, fields: props.map((p) => this.field(p)) };
+    // fits, so the row is open. Its tag is "": the program builds objects as
+    // rows tagged "", as main_named's records and tuples are (Prop. 4.4(4)),
+    // so the type admits no TE row.
+    return C.and([C.anon, { t: "row", open: true, fields: props.map((p) => this.field(p)) }]);
   }
 
   // A field. An optional field, f?: T, is f: T | undefined (decision D5):
@@ -307,7 +314,7 @@ export class Types {
     // A symbol-keyed field, [Symbol.iterator], is named by its source
     // spelling; tsc's own name for it carries an internal number.
     const key = p.name.startsWith("__@") ? `%${this.checker.symbolToString(p)}` : p.name;
-    return { key: C.name(key), mode: isReadonly(p) ? "imm" : "mut", ty: this.ty(this.checker.getTypeOfSymbol(p)) };
+    return { key: C.name(key), mode: fieldMode(p), ty: this.ty(this.checker.getTypeOfSymbol(p)) };
   }
 
   // A function type. An optional parameter's type includes undefined; a rest
@@ -368,7 +375,12 @@ export class Types {
       // write can change.
       const sym = ((t as ts.TypeReference).target ?? t).symbol;
       if (sym && (sym.flags & ts.SymbolFlags.Class || isLibraryClass(t))) return this.brandPattern(t);
-      if (t.getCallSignatures().length === 0) return C.anyRow;
+      if (t.getCallSignatures().length > 0) return undefined;
+      // {} admits strings and numbers; any other object type is a row tagged
+      // "" (shape).
+      if (this.checker.getPropertiesOfType(t).length === 0 && this.checker.getIndexInfosOfType(t).length === 0)
+        return C.not(C.or([C.nullTy, C.undefinedTy]));
+      return C.anon;
     }
     return undefined;
   }
@@ -384,6 +396,24 @@ export function isReadonly(p: ts.Symbol): boolean {
   const decls = p.declarations ?? [];
   return decls.length > 0
     && decls.every((d) => (ts.getCombinedModifierFlags(d as ts.Declaration) & ts.ModifierFlags.Readonly) !== 0);
+}
+
+// A class's readonly field: only the class's constructor builds a row with
+// its brand (main_named App. C.4), so the field is immutable.
+export function isClassReadonly(p: ts.Symbol): boolean {
+  const decls = p.declarations ?? [];
+  return decls.length > 0 && decls.every((d) =>
+    (ts.isPropertyDeclaration(d) || ts.isParameter(d)) && ts.isClassLike(ts.isParameter(d) ? d.parent.parent : d.parent)
+    && (ts.getCombinedModifierFlags(d as ts.Declaration) & ts.ModifierFlags.Readonly) !== 0);
+}
+
+// The mode of a field in a type. TypeScript's readonly says only that this
+// type does not write the field: tsc lets a mutable object flow into a
+// readonly type, and an alias may write it. That is main_named's read-only
+// view, ro, as for C's const (App. E). A class's readonly field is immutable
+// (isClassReadonly).
+export function fieldMode(p: ts.Symbol): C.Mode {
+  return isClassReadonly(p) ? "imm" : isReadonly(p) ? "ro" : "mut";
 }
 
 // A dictionary type, { [k: string]: T } or Record<string, T>: one string

@@ -176,6 +176,7 @@ let decl j =
           params = list ty (field "params" j);
           rest = Option.map ty (field_opt "rest" j);
           ret = ty (field "ret" j);
+          impl = Option.map string (field_opt "js" j);
         }
   | "fun" -> (
       match value (field "lam" j) with

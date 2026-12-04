@@ -1,0 +1,314 @@
+(* The core's type checker
+
+   The bidirectional rules of main_named Fig. 4 and App. D.4, over the
+   core's own types, with CoreSub's emptiness test as the one place subtyping
+   is decided (Sub). Every binder in the core is annotated, so most forms
+   synthesize; a checked position synthesizes, then asks for a subtype.
+
+   The rules, as this file applies them:
+   - Let: the bound term synthesizes A; x is bound at A & !TE, and the let
+     passes A & TE on, so a let synthesizes (its body's type) | (A & TE).
+   - Leto: x is bound at A | (UE & {0: !TE}_c).
+   - Raise-UE: the payload is no TE, and the raise synthesizes Bot.
+     Raise-TE: synthesizes TE & {0: A}_c.
+   - Row (New): t & {k1: s1, ..., kn: sn}_c, each value checked against its
+     declared s_i.
+   - Read: the row is below {ro k: R}, and the read synthesizes R. Write: the
+     row is below {mut k: W}, and the value checks against W.
+   - Cast: the target is a discriminant type, and the cast synthesizes A & D.
+   - Match: arm i is checked with its binders, and the scrutinee if it is a
+     variable, at S & P_i & !(P_1 | ... | P_{i-1}) (Remark 4.3(4)); S & !(P_1 |
+     ... | P_n) must be empty (Remark 4.3(2)).
+   - Inst (TApp): instantiates a forall, with as many types as variables.
+
+   Two departures, both for TypeScript's functions, which take several
+   arguments: an application may leave out trailing arguments whose
+   parameters admit undefined, which JavaScript passes for them, and a
+   primitive may take a rest parameter. *)
+
+open Core
+
+exception Type_error of string
+
+let fail fmt = Printf.ksprintf (fun s -> raise (Type_error s)) fmt
+let show = CorePrint.show_ty
+
+(* A variable's type, and for a primitive with a rest parameter, the rest's
+   type. *)
+type binding = { ty : ty; rest : ty option }
+
+module Env = Map.Make (String)
+
+(* [untyped]: functions skipped without even a signature. *)
+type ctx = { sub : CoreSub.ctx; untyped : string list }
+
+let te = Token te_token
+let unit_ty = And (Token Row.Anon, Row { kind = Row.Closed; fields = [] })
+let ue_row = And (Token ue_token, Row { kind = Row.Closed; fields = [ { key = ue_key; mode = Imm; ty = Not te } ] })
+let is_empty ctx t = CoreSub.is_empty ctx.sub t
+let sub ctx a b = CoreSub.sub ctx.sub a b
+
+let expect ctx what a b =
+  if not (sub ctx a b) then fail "%s: %s is not a subtype of %s" what (show a) (show b)
+
+(* A & B, leaving out what adds nothing, so types in messages stay readable. *)
+let meet ctx a b = if sub ctx a b then a else if sub ctx b a then b else And (a, b)
+let join ctx a b = if sub ctx a b then b else if sub ctx b a then a else Or (a, b)
+
+(* --- reading types -------------------------------------------------------- *)
+
+let label = Row.show_label
+
+(* The non-empty disjuncts of a type. *)
+let disjuncts ctx t = CoreSub.dnf ctx.sub [] t |> List.filter (fun d -> not (CoreSub.disjunct_empty ctx.sub d))
+
+(* Each disjunct's positive rows' fields. *)
+let row_disjuncts ctx t =
+  disjuncts ctx t |> List.map (fun (d : CoreSub.disjunct) -> List.concat_map (function CoreSub.ARow (_, fs) -> fs | _ -> []) d.pos)
+
+(* The function type to apply: one that every case of t is below, such as
+   (() -> Float) from (undefined | (() -> Float)) & !undefined. App's premise,
+   t <: the arrow, is checked where it is used. *)
+let as_arrow ctx t =
+  let arrow_of (d : CoreSub.disjunct) = List.find_map (function CoreSub.AArrow (ps, r) -> Some (ps, r) | _ -> None) d.pos in
+  match disjuncts ctx t with
+  | [] -> None
+  | d :: _ -> (
+      match arrow_of d with
+      | Some (ps, r) when sub ctx t (Arrow (ps, r)) -> Some (ps, r)
+      | _ -> None)
+
+(* The type a read of k synthesizes: in each case of t, the meet of what its
+   rows say about k. The rule itself, t <: {ro k: R}, is then checked. *)
+let read_type ctx t k =
+  let field_in fields =
+    match List.filter (fun (f : field) -> Row.answers f.key k) fields with
+    | [] -> fail "%s may not have field %s" (show t) (label k)
+    | fs -> CoreSub.conj (List.map (fun (f : field) -> f.ty) fs)
+  in
+  match row_disjuncts ctx t with
+  | [] -> Bot
+  | d :: ds -> List.fold_left (fun acc fs -> join ctx acc (field_in fs)) (field_in d) ds
+
+(* The type a write to k must supply: the mut type of k, which every case of
+   t must agree on, as a mut field is invariant. *)
+let write_type ctx t k =
+  let mut_in fields =
+    List.find_map (fun (f : field) -> if f.mode = Mut && Row.answers f.key k then Some f.ty else None) fields
+  in
+  match List.find_map mut_in (row_disjuncts ctx t) with
+  | Some w -> w
+  | None -> fail "%s has no mut field %s" (show t) (label k)
+
+(* --- discriminant types --------------------------------------------------- *)
+
+(* What a run-time test can decide: tokens, base types, literals, and rows
+   whose fields are values (Corollary 6.5: a cast never constrains the
+   contents of a mut field), closed under the connectives. *)
+let rec discriminant ctx seen t =
+  match t with
+  | Top | Bot | Base _ | Lit _ | Token _ -> true
+  | Row { fields; _ } -> List.for_all (fun (f : field) -> f.mode <> Mut && discriminant ctx seen f.ty) fields
+  | And (a, b) | Or (a, b) -> discriminant ctx seen a && discriminant ctx seen b
+  | Not a -> discriminant ctx seen a
+  | Pred (n, args) -> List.mem n seen || discriminant ctx (n :: seen) (CoreSub.unfold ctx.sub n args)
+  | Arrow _ | Forall _ | TVar _ -> false
+
+(* Brands (main_named App. C.4). A class's instances carry a brand field,
+   is%C: tok(C), and a test of the brand narrows to the class's type C: "the
+   downcast is the narrowing". That holds because C's token is generative and
+   every row built with the brand is checked against C where it is built
+   (New below); its brand is immutable and its other fields keep their types,
+   so it stays in C. A generic class's type needs its arguments, which a
+   brand does not carry, so only classes without parameters narrow this way. *)
+let brands (fields : field list) =
+  List.filter_map
+    (fun (f : field) ->
+      match (f.key, f.ty) with
+      | Row.Name k, Token (Row.Tok c) when String.length k > 3 && String.sub k 0 3 = "is%" && String.sub k 3 (String.length k - 3) = c -> Some c
+      | _ -> None)
+    fields
+
+let branded_class ctx c = match Hashtbl.find_opt ctx.sub.CoreSub.preds c with Some ([], _) -> true | _ -> false
+
+(* What a test of d tells: d, and the class of each brand it tests. *)
+let narrowing ctx d =
+  match d with
+  | Row { fields; _ } -> List.fold_left (fun acc c -> if branded_class ctx c then And (acc, Pred (c, [])) else acc) d (brands fields)
+  | _ -> d
+
+(* --- patterns ------------------------------------------------------------- *)
+
+let rec pattern_ty = function
+  | PWild | PVar _ -> Top
+  | PType t | PTyped (_, t) -> t
+  | PFields (tok, fs) ->
+      let row = Row { kind = Row.Open; fields = List.map (fun (k, p) -> { key = k; mode = Ro; ty = pattern_ty p }) fs } in
+      ( match tok with Some t -> And (Token t, row) | None -> row)
+
+(* The binders of a pattern matched by a value of type t. *)
+let rec binders ctx t p env =
+  match p with
+  | PWild | PType _ -> env
+  | PVar x | PTyped (x, _) -> Env.add x { ty = t; rest = None } env
+  | PFields (_, fs) ->
+      List.fold_left (fun env (k, p) -> binders ctx (meet ctx (read_type ctx t k) (pattern_ty p)) p env) env fs
+
+(* --- the rules ------------------------------------------------------------ *)
+
+let rec value ctx env v : binding =
+  match v with
+  | Var x -> (
+      match Env.find_opt x env with
+      | Some b -> b
+      | None when List.mem x ctx.untyped -> fail "uses %s, which the translation skipped without a signature" x
+      | None -> fail "unbound variable %s" x)
+  | Num n -> { ty = Lit (Ty.LNum n); rest = None }
+  | Str s -> { ty = Lit (Ty.LStr s); rest = None }
+  | Bool b -> { ty = Lit (Ty.LBool b); rest = None }
+  | Null -> { ty = null_ty; rest = None }
+  | Undefined -> { ty = undefined_ty; rest = None }
+  | Lam l -> { ty = lam ctx env l; rest = None }
+
+and value_ty ctx env v = (value ctx env v).ty
+and check_value ctx env what v t = expect ctx what (value_ty ctx env v) t
+
+(* Lam: the body checks against the declared result, with the parameters
+   bound. A polymorphic one is Poly's Λ around it. *)
+and lam ctx env (l : lam) =
+  let env' = List.fold_left (fun env (x, t) -> Env.add x { ty = t; rest = None } env) env l.params in
+  expect ctx "the function's result" (expr ctx env' l.body).ty l.ret;
+  let arrow = Arrow (List.map snd l.params, l.ret) in
+  if l.tparams = [] then arrow else Forall (l.tparams, arrow)
+
+and expr ctx env e : binding =
+  let ty t = { ty = t; rest = None } in
+  match e with
+  | Val v -> value ctx env v
+  | App (f, args) ->
+      let fb = value ctx env f in
+      let ps, r =
+        match as_arrow ctx fb.ty with Some x -> x | None -> fail "%s is applied but has type %s" (CorePrint.show_value_atom f) (show fb.ty)
+      in
+      let n = List.length ps in
+      List.iteri
+        (fun i a ->
+          match List.nth_opt ps i with
+          | Some p -> check_value ctx env (Printf.sprintf "argument %d" (i + 1)) a p
+          | None -> (
+              match fb.rest with
+              | Some rt -> check_value ctx env (Printf.sprintf "argument %d" (i + 1)) a rt
+              | None -> fail "%d arguments given to a function of %d parameters" (List.length args) n))
+        args;
+      List.iteri (fun i p -> if i >= List.length args then expect ctx (Printf.sprintf "missing argument %d" (i + 1)) undefined_ty p) ps;
+      ty r
+  | Let (x, e1, e2) ->
+      let b1 = expr ctx env e1 in
+      let escapes = And (b1.ty, te) in
+      let none_escape = is_empty ctx escapes in
+      let bound = if none_escape then b1.ty else And (b1.ty, Not te) in
+      let b2 = expr ctx (Env.add x { b1 with ty = bound } env) e2 in
+      if none_escape then ty b2.ty else ty (join ctx b2.ty escapes)
+  | LetRec (binds, body) ->
+      let env' = List.fold_left (fun env (x, t, _) -> Env.add x { ty = t; rest = None } env) env binds in
+      List.iter (fun (x, t, l) -> expect ctx ("the recursive function " ^ x) (lam ctx env' l) t) binds;
+      expr ctx env' body
+  | New (tok, inits) ->
+      List.iter (fun i -> check_value ctx env ("field " ^ label i.ikey) i.ivalue i.ity) inits;
+      let fields = List.map (fun i -> { key = i.ikey; mode = i.imode; ty = i.ity }) inits in
+      let t = And (Token tok, Row { kind = Row.Closed; fields }) in
+      List.iter
+        (fun c -> if branded_class ctx c then expect ctx ("a row with the brand of " ^ c) t (Pred (c, [])))
+        (brands fields);
+      ty t
+  | Read (v, k) ->
+      let t = value_ty ctx env v in
+      let r = read_type ctx t k in
+      expect ctx ("reading " ^ label k) t (Row { kind = Row.Open; fields = [ { key = k; mode = Ro; ty = r } ] });
+      ty r
+  | Write (v1, k, v2) ->
+      let t = value_ty ctx env v1 in
+      let w = write_type ctx t k in
+      expect ctx ("writing " ^ label k) t (Row { kind = Row.Open; fields = [ { key = k; mode = Mut; ty = w } ] });
+      check_value ctx env ("the value written to " ^ label k) v2 w;
+      ty unit_ty
+  | Match (v, arms) ->
+      let s = value_ty ctx env v in
+      let missed, results =
+        List.fold_left
+          (fun (rest, results) (p, body) ->
+            let d = pattern_ty p in
+            let here = meet ctx rest (narrowing ctx d) in
+            let env = binders ctx here p env in
+            let env = match v with Var x -> Env.add x { (Env.find x env) with ty = here } env | _ -> env in
+            let result = (expr ctx env body).ty in
+            (* A dead arm is still checked, but no value reaches it, and the
+               scrutinee's type only shrinks as the program runs, so its
+               result is no result of the match. *)
+            let results = if is_empty ctx here then results else result :: results in
+            (CoreSub.conj [ rest; Not d ], results))
+          (s, []) arms
+      in
+      if not (is_empty ctx missed) then fail "the match misses values of type %s" (show missed);
+      ty (match List.rev results with [] -> Bot | r :: rs -> List.fold_left (join ctx) r rs)
+  | Cast (d, v) ->
+      if not (discriminant ctx [] d) then fail "cast to %s, which is not a discriminant type" (show d);
+      ty (meet ctx (value_ty ctx env v) (narrowing ctx d))
+  | TApp (v, tys) -> (
+      let b = value ctx env v in
+      match b.ty with
+      | Forall (vs, body) when List.length vs = List.length tys ->
+          List.iter (fun t -> expect ctx "a type argument" t (Not te)) tys;
+          let m = List.combine vs tys in
+          { ty = CoreSub.subst m body; rest = Option.map (CoreSub.subst m) b.rest }
+      | t -> fail "%s is instantiated with %d types but has type %s" (CorePrint.show_value_atom v) (List.length tys) (show t))
+  | Raise v ->
+      check_value ctx env "an untracked exception" v (Not te);
+      ty Bot
+  | RaiseTE v ->
+      let t = value_ty ctx env v in
+      ty (And (te, Row { kind = Row.Closed; fields = [ { key = ue_key; mode = Imm; ty = t } ] }))
+  | Leto (x, e1, e2) ->
+      let b1 = expr ctx env e1 in
+      expr ctx (Env.add x { ty = Or (b1.ty, ue_row); rest = None } env) e2
+
+(* --- programs ------------------------------------------------------------- *)
+
+type result = { name : string; src : src option; error : string option }
+
+let globals (p : program) =
+  List.fold_left
+    (fun env d ->
+      match d with
+      | Prim { name; tparams; params; rest; ret; _ } ->
+          let arrow = Arrow (params, ret) in
+          Env.add name { ty = (if tparams = [] then arrow else Forall (tparams, arrow)); rest } env
+      | Global { name; ty; _ } ->
+          let cell = And (Token Row.Anon, Row { kind = Row.Closed; fields = [ { key = Row.Name "contents"; mode = Mut; ty } ] }) in
+          Env.add name { ty = cell; rest = None } env
+      | Fun { name; lam = l; _ } ->
+          let arrow = Arrow (List.map snd l.params, l.ret) in
+          Env.add name { ty = (if l.tparams = [] then arrow else Forall (l.tparams, arrow)); rest = None } env
+      | Skipped { name; ty = Some t; _ } -> Env.add name { ty = t; rest = None } env
+      | Skipped { ty = None; _ } | Pred _ -> env)
+    Env.empty p
+
+(* Checks each function of a program, and reports each one's first error. *)
+let program (p : program) : result list =
+  let untyped = List.filter_map (function Skipped { name; ty = None; _ } -> Some name | _ -> None) p in
+  let ctx = { sub = CoreSub.make p; untyped } in
+  let env = globals p in
+  List.filter_map
+    (function
+      | Fun { name; lam = l; src } ->
+          let error =
+            try
+              ignore (lam ctx env l);
+              None
+            with
+            | Type_error msg -> Some msg
+            | Invalid_argument msg -> Some ("ill-formed type: " ^ msg)
+          in
+          Some { name; src = Some src; error }
+      | _ -> None)
+    p
