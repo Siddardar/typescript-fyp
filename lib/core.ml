@@ -91,12 +91,20 @@ and pattern =
 
 type src = { file : string; line : int }
 
+(* The member of the host's standard library a primitive calls. Each backend
+   decides how to reach it. A primitive without one is the core's own, such
+   as num.add, and each backend implements it by name. *)
+type host =
+  | Method of string  (* r.m(...args), on the first argument *)
+  | Get of string  (* r.f, on the only argument *)
+  | Call of string list  (* a global function by its path, as Math.max *)
+  | Value of string list  (* a global value by its path, as Number.MAX_VALUE *)
+  | Construct of string  (* new C(...args), of a global class *)
+
 type decl =
   | Pred of { name : string; params : string list; ty : ty }
-  | Prim of { name : string; tparams : string list; params : ty list; rest : ty option; ret : ty; impl : string option }
-      (* trusted: a signature with no body. [impl] is its JavaScript
-         implementation, written by the front end, which knows whether it is a
-         method, a property read, or a constructor; trusted too *)
+  | Prim of { name : string; tparams : string list; params : ty list; rest : ty option; ret : ty; host : host option }
+      (* trusted: a signature with no body *)
   | Global of { name : string; ty : ty; src : src }
       (* a cell, {mut contents: ty}, holding undefined until the program's
          main function initializes it *)

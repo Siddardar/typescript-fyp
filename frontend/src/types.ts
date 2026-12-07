@@ -265,8 +265,11 @@ export class Types {
     return { t: "row", open: true, fields: [brand(this.globals.typeName(sym))] };
   }
 
-  // [A, B]: a closed row with positional keys, tagged "", mutable, or the
-  // read-only view of one if readonly (see fieldMode).
+  // [A, B]: a closed row with positional keys, mutable, or the read-only view
+  // of one if readonly (see fieldMode). It carries the token Array: a tuple is
+  // an array at run time, which no test can tell from an array of the same
+  // length, so the two types must not be disjoint.
+  // Their phantom fields (%elem) do not count as keys of a closed row.
   private tuple(t: ts.TupleTypeReference): C.Ty {
     const target = t.target;
     if (target.hasRestElement || target.elementFlags.some((f) => f & ts.ElementFlags.Optional))
@@ -274,7 +277,7 @@ export class Types {
     const mode: C.Mode = target.readonly ? "ro" : "mut";
     const fields = this.checker.getTypeArguments(t).slice(0, target.fixedLength)
       .map((a, i) => ({ key: { pos: i }, mode, ty: this.ty(a) }));
-    return C.and([C.anon, { t: "row", open: false, fields }]);
+    return C.and([{ t: "token", tok: "Array" }, { t: "row", open: false, fields }]);
   }
 
   // An object type's structure: a function type, or an open row.
@@ -285,7 +288,7 @@ export class Types {
     if (calls.length > 0) {
       if (calls.length > 1) throw new Unsupported("overloaded function type");
       if (props.length > 0) throw new Unsupported("callable object type");
-      return this.signature(calls[0]);
+      return this.signature(calls[0], true);
     }
     if (t.getConstructSignatures().length > 0) throw new Unsupported("class");
     const dict = dictInfo(checker, t);
@@ -300,8 +303,8 @@ export class Types {
     if (props.length === 0) return C.and([C.notTE, C.not(C.or([C.nullTy, C.undefinedTy]))]);
     // TypeScript object types are structural: a value with more fields still
     // fits, so the row is open. Its tag is "": the program builds objects as
-    // rows tagged "", as main_named's records and tuples are (Prop. 4.4(4)),
-    // so the type admits no TE row.
+    // rows tagged "", as main_named's records are (Row rule), so the type
+    // admits no TE row.
     return C.and([C.anon, { t: "row", open: true, fields: props.map((p) => this.field(p)) }]);
   }
 
@@ -319,9 +322,23 @@ export class Types {
 
   // A function type. An optional parameter's type includes undefined; a rest
   // parameter is an array; type parameters make it a forall.
-  signature(sig: ts.Signature): C.Ty {
-    const params = sig.parameters.map((p) => this.ty(this.checker.getTypeOfSymbol(p)));
-    const arrow: C.Ty = { t: "arrow", params, ret: this.ty(this.checker.getReturnTypeOfSignature(sig)) };
+  // [asType]: the signature of a function type, () => void, rather than of a
+  // declared function. There void says the result is ignored, and tsc lets a
+  // function returning anything have the type, so its result is any value
+  // but a TE row. A declared function's void result is undefined.
+  signature(sig: ts.Signature, asType = false): C.Ty {
+    // An optional parameter, f?: T or f = v, admits undefined from a caller,
+    // which a call that leaves it out passes; tsc's type for the symbol is
+    // the one inside the body, without undefined when it has a default.
+    const params = sig.parameters.map((p) => {
+      const t = this.ty(this.checker.getTypeOfSymbol(p));
+      const d = p.valueDeclaration;
+      const optional = !!d && ts.isParameter(d) && this.checker.isOptionalParameter(d) && !d.dotDotDotToken;
+      return optional ? C.or([t, C.undefinedTy]) : t;
+    });
+    const retTs = this.checker.getReturnTypeOfSignature(sig);
+    const ret = asType && retTs.flags & ts.TypeFlags.Void ? C.notTE : this.ty(retTs);
+    const arrow: C.Ty = { t: "arrow", params, ret };
     const tparams = sig.typeParameters?.map((p) => p.symbol.name) ?? [];
     return tparams.length ? { t: "forall", vars: tparams, body: arrow } : arrow;
   }
@@ -369,8 +386,8 @@ export class Types {
       | F.Null | F.Undefined | F.Void))
       return this.structural(t);
     if (t.flags & F.Object) {
-      if (this.checker.isArrayType(t)) return { t: "token", tok: "Array" };
-      if (dictInfo(this.checker, t)) return { t: "token", tok: "Dict" };
+      if (this.checker.isArrayType(t) || this.checker.isTupleType(t)) return { t: "token", tok: "Array" };
+      if (dictInfo(this.checker, t)) return C.anon;
       // A class or library instance is told apart by its brand, which no
       // write can change.
       const sym = ((t as ts.TypeReference).target ?? t).symbol;

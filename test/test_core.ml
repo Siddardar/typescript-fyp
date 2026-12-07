@@ -181,6 +181,25 @@ let () =
   check "prints a pattern as its own test" (contains js "if (v_p === null) {");
   check "prints no type interpreter" (not (contains js "__is"))
 
+(* The backend split: the core names a primitive, and the JavaScript backend
+   implements it (JsPrims). *)
+let () =
+  let prim extra = read ({|{"decls":[{"d":"prim","name":"lib.p","params":[],"ret":{"t":"top"}|} ^ extra ^ "}]}") in
+  check "a core primitive runs from the backend's table" (contains (CoreJs.program (read program)) "(s) => s.toUpperCase()");
+  check "a method runs on its receiver"
+    (contains (CoreJs.program (prim {|,"host":{"k":"method","name":"padStart"}|})) {|(r, ...a) => r["padStart"](...a)|});
+  check "a property is read from its receiver"
+    (contains (CoreJs.program (prim {|,"host":{"k":"get","name":"size"}|})) {|(r) => r["size"]|});
+  check "a global function is called by its path"
+    (contains (CoreJs.program (prim {|,"host":{"k":"call","path":["Math","max"]}|})) {|(...a) => globalThis["Math"]["max"](...a)|});
+  check "a global value is read by its path"
+    (contains (CoreJs.program (prim {|,"host":{"k":"value","path":["Number","MAX_VALUE"]}|})) {|() => globalThis["Number"]["MAX_VALUE"]|});
+  check "a library class is constructed"
+    (contains (CoreJs.program (prim {|,"host":{"k":"new","name":"Map"}|})) {|(...a) => new globalThis["Map"](...a)|});
+  check "a primitive the backend cannot run is not printed"
+    (match CoreJs.program (prim "") with exception CoreJs.No_impl "lib.p" -> true | _ -> false);
+  check "an unknown host form is malformed" (malformed {|{"decls":[{"d":"prim","name":"p","params":[],"ret":{"t":"top"},"host":{"k":"eval"}}]}|})
+
 let () =
   Printf.printf "core: %d/%d passed\n" (!total - !failures) !total;
   if !failures > 0 then exit 1

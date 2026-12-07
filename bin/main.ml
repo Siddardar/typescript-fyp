@@ -7,6 +7,7 @@ let usage () =
   prerr_endline "       main parse-string <text>";
   prerr_endline "       main core <file.json | ->   read a translated program, check it is well formed, print it";
   prerr_endline "       main js <file.json | ->     type-check a translated program, then print it as JavaScript";
+  prerr_endline "       main js --instrument <file.json | ->   the same, checking each binder's type as it runs";
   prerr_endline "       main typecheck <file.json | ->   type-check a translated program in the core";
   exit 1
 
@@ -51,15 +52,21 @@ let core path =
 (* A translated program as JavaScript, for running it next to the original.
    Only a program the core checker accepts is printed: what it runs is what
    was checked, with a run-time test wherever the core has a cast. *)
-let js path =
+let js ?(instrument = false) path =
   let read () = if path = "-" then CoreJson.of_string (In_channel.input_all stdin) else CoreJson.of_file path in
   match read () with
   | exception CoreJson.Malformed msg ->
       prerr_endline ("malformed core: " ^ msg);
       exit 1
   | prog -> (
-      match List.filter_map (fun (r : CoreCheck.result) -> Option.map (fun m -> (r.name, m)) r.error) (CoreCheck.program prog) with
-      | [] -> print_string (CoreJs.program prog)
+      let results, types = CoreCheck.program_types prog in
+      match List.filter_map (fun (r : CoreCheck.result) -> Option.map (fun m -> (r.name, m)) r.error) results with
+      | [] -> (
+          match if instrument then CoreJs.program ~instrument:types prog else CoreJs.program prog with
+          | js -> print_string js
+          | exception CoreJs.No_impl name ->
+              prerr_endline ("not printed: the JavaScript backend has no implementation of the primitive " ^ name);
+              exit 1)
       | errors ->
           List.iter (fun (name, msg) -> prerr_endline ("type error in " ^ name ^ ": " ^ msg)) errors;
           prerr_endline "not printed: the core checker refused the program";
@@ -92,6 +99,7 @@ let () =
   match Array.to_list Sys.argv with
   | _ :: "typecheck" :: path :: _ -> typecheck path
   | _ :: "core" :: path :: _ -> core path
+  | _ :: "js" :: "--instrument" :: path :: _ -> js ~instrument:true path
   | _ :: "js" :: path :: _ -> js path
   | _ :: "check" :: path :: _ -> check Parser.of_file path
   | _ :: "check-string" :: text :: _ -> check Parser.of_string text

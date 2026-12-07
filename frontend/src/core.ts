@@ -60,9 +60,19 @@ export type Pattern =
 
 export interface Src { file: string; line: number }
 
+// The member of the host's standard library a primitive calls. Each backend
+// decides how to reach it. A primitive without one is the core's own, such as
+// num.add, and each backend implements it by name.
+export type Host =
+  | { k: "method"; name: string }  // r.m(...args), on the first argument
+  | { k: "get"; name: string }  // r.f, on the only argument
+  | { k: "call"; path: string[] }  // a global function by its path, as Math.max
+  | { k: "value"; path: string[] }  // a global value by its path
+  | { k: "new"; name: string };  // new C(...args), of a global class
+
 export type Decl =
   | { d: "pred"; name: string; params?: string[]; ty: Ty }
-  | { d: "prim"; name: string; tparams?: string[]; params: Ty[]; rest?: Ty; ret: Ty; js?: string }
+  | { d: "prim"; name: string; tparams?: string[]; params: Ty[]; rest?: Ty; ret: Ty; host?: Host }
   | { d: "global"; name: string; ty: Ty; src: Src }
   | { d: "fun"; name: string; lam: Lam; src: Src }
   | { d: "skipped"; name: string; ty?: Ty; reason: string; src: Src };

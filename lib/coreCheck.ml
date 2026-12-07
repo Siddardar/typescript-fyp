@@ -40,7 +40,11 @@ type binding = { ty : ty; rest : ty option }
 module Env = Map.Make (String)
 
 (* [untyped]: functions skipped without even a signature. *)
-type ctx = { sub : CoreSub.ctx; untyped : string list }
+(* [binders] records the type each let and leto binder gets, by the function
+   it is in and its name, for the instrumented printer (CoreJs). *)
+type ctx = { sub : CoreSub.ctx; untyped : string list; binders : (string * string, ty) Hashtbl.t; mutable fn : string }
+
+let record ctx x t = if x <> "_" then Hashtbl.add ctx.binders (ctx.fn, x) t
 
 let te = Token te_token
 let unit_ty = And (Token Row.Anon, Row { kind = Row.Closed; fields = [] })
@@ -102,13 +106,22 @@ let write_type ctx t k =
 
 (* --- discriminant types --------------------------------------------------- *)
 
-(* What a run-time test can decide: tokens, base types, literals, and rows
-   whose fields are values (Corollary 6.5: a cast never constrains the
-   contents of a mut field), closed under the connectives. *)
+let is_brand = function Row.Name k -> String.length k > 3 && String.sub k 0 3 = "is%" | _ -> false
+
+(* What a run-time test can decide: tokens, base types, literals, and rows,
+   closed under the connectives. A row's fields are read-only views, the form
+   "row patterns demand" (Sec. 4.2): a test reads a field's contents, and
+   cannot tell whether they are a value or a location. Only a brand, which is
+   always immutable (New below), is an immutable field. A phantom field exists
+   only in types, so no test can read it. *)
 let rec discriminant ctx seen t =
   match t with
   | Top | Bot | Base _ | Lit _ | Token _ -> true
-  | Row { fields; _ } -> List.for_all (fun (f : field) -> f.mode <> Mut && discriminant ctx seen f.ty) fields
+  | Row { fields; _ } ->
+      List.for_all
+        (fun (f : field) ->
+          (f.mode = Ro || (f.mode = Imm && is_brand f.key)) && (not (CoreSub.phantom f.key)) && discriminant ctx seen f.ty)
+        fields
   | And (a, b) | Or (a, b) -> discriminant ctx seen a && discriminant ctx seen b
   | Not a -> discriminant ctx seen a
   | Pred (n, args) -> List.mem n seen || discriminant ctx (n :: seen) (CoreSub.unfold ctx.sub n args)
@@ -136,6 +149,45 @@ let narrowing ctx d =
   match d with
   | Row { fields; _ } -> List.fold_left (fun acc c -> if branded_class ctx c then And (acc, Pred (c, [])) else acc) d (brands fields)
   | _ -> d
+
+(* Rule 5.1: a test reads a mut field "only through its declared type, never
+   its contents" (Remark 4.3). The test of a field's contents splits nothing
+   unless the field is immutable; on a mut or read-only field, or one the
+   scrutinee's type says nothing about, its outcome must follow from the
+   field's type: every value of that type passes, or none does. Otherwise the
+   checker and the run-time test disagree: the test reads what a write left
+   there, and the checker the type the field was declared at. A brand is
+   immutable wherever it is (New below). *)
+let rec decided ctx seen a d =
+  match d with
+  | Row { fields; _ } ->
+      List.iter
+        (fun (f : field) ->
+          if not (is_brand f.key) then
+            List.iter
+              (fun (dj : CoreSub.disjunct) ->
+                let prim_or_fun = List.exists (function CoreSub.APrim _ | CoreSub.AArrow _ | CoreSub.AForall _ -> true | _ -> false) dj.pos in
+                if not prim_or_fun then
+                  let fs =
+                    List.concat_map (function CoreSub.ARow (_, fs) -> fs | _ -> []) dj.pos
+                    |> List.filter (fun (g : field) -> Row.answers g.key f.key)
+                  in
+                  let tys (gs : field list) = CoreSub.conj (List.map (fun (g : field) -> g.ty) gs) in
+                  match List.filter (fun (g : field) -> g.mode = Imm) fs with
+                  | [] ->
+                      let w = if fs = [] then Not te else tys fs in
+                      if not (sub ctx w f.ty || is_empty ctx (And (w, f.ty))) then
+                        fail "the test of field %s reads contents of type %s, which it splits by %s: only an immutable field may be split (Rule 5.1)"
+                          (label f.key) (show w) (show f.ty)
+                  | imm -> decided ctx seen (tys imm) f.ty)
+              (disjuncts ctx a))
+        fields
+  | And (x, y) | Or (x, y) ->
+      decided ctx seen a x;
+      decided ctx seen a y
+  | Not x -> decided ctx seen a x
+  | Pred (n, args) -> if not (List.mem n seen) then decided ctx (n :: seen) a (CoreSub.unfold ctx.sub n args)
+  | _ -> ()
 
 (* --- patterns ------------------------------------------------------------- *)
 
@@ -207,6 +259,7 @@ and expr ctx env e : binding =
       let escapes = And (b1.ty, te) in
       let none_escape = is_empty ctx escapes in
       let bound = if none_escape then b1.ty else And (b1.ty, Not te) in
+      record ctx x bound;
       let b2 = expr ctx (Env.add x { b1 with ty = bound } env) e2 in
       if none_escape then ty b2.ty else ty (join ctx b2.ty escapes)
   | LetRec (binds, body) ->
@@ -215,6 +268,7 @@ and expr ctx env e : binding =
       expr ctx env' body
   | New (tok, inits) ->
       List.iter (fun i -> check_value ctx env ("field " ^ label i.ikey) i.ivalue i.ity) inits;
+      List.iter (fun i -> if is_brand i.ikey && i.imode <> Imm then fail "brand %s built %s" (label i.ikey) "not immutable") inits;
       let fields = List.map (fun i -> { key = i.ikey; mode = i.imode; ty = i.ity }) inits in
       let t = And (Token tok, Row { kind = Row.Closed; fields }) in
       List.iter
@@ -238,6 +292,7 @@ and expr ctx env e : binding =
         List.fold_left
           (fun (rest, results) (p, body) ->
             let d = pattern_ty p in
+            decided ctx [] rest d;
             let here = meet ctx rest (narrowing ctx d) in
             let env = binders ctx here p env in
             let env = match v with Var x -> Env.add x { (Env.find x env) with ty = here } env | _ -> env in
@@ -253,7 +308,9 @@ and expr ctx env e : binding =
       ty (match List.rev results with [] -> Bot | r :: rs -> List.fold_left (join ctx) r rs)
   | Cast (d, v) ->
       if not (discriminant ctx [] d) then fail "cast to %s, which is not a discriminant type" (show d);
-      ty (meet ctx (value_ty ctx env v) (narrowing ctx d))
+      let a = value_ty ctx env v in
+      decided ctx [] a d;
+      ty (meet ctx a (narrowing ctx d))
   | TApp (v, tys) -> (
       let b = value ctx env v in
       match b.ty with
@@ -270,9 +327,17 @@ and expr ctx env e : binding =
       ty (And (te, Row { kind = Row.Closed; fields = [ { key = ue_key; mode = Imm; ty = t } ] }))
   | Leto (x, e1, e2) ->
       let b1 = expr ctx env e1 in
+      record ctx x (Or (b1.ty, ue_row));
       expr ctx (Env.add x { ty = Or (b1.ty, ue_row); rest = None } env) e2
 
 (* --- programs ------------------------------------------------------------- *)
+
+(* Whether the checker lets a cast or pattern test a value of type a against
+   d: d is a discriminant type, and the test reads no field it may not
+   (Rule 5.1). For test_runtime.ml, which checks the printed tests. *)
+let test_allowed (p : program) a d =
+  let ctx = { sub = CoreSub.make p; untyped = []; binders = Hashtbl.create 1; fn = "" } in
+  discriminant ctx [] d && match decided ctx [] a d with () -> true | exception Type_error _ -> false
 
 type result = { name : string; src : src option; error : string option }
 
@@ -294,13 +359,18 @@ let globals (p : program) =
     Env.empty p
 
 (* Checks each function of a program, and reports each one's first error. *)
-let program (p : program) : result list =
+(* Checks each function of a program, and reports each one's first error, and
+   the type of each let and leto binder: a table from the function's name and
+   the binder's to its type. A binder whose name repeats in a function has a
+   type for each, and the printer checks none of them. *)
+let program_types (p : program) : result list * (string * string, ty) Hashtbl.t =
   let untyped = List.filter_map (function Skipped { name; ty = None; _ } -> Some name | _ -> None) p in
-  let ctx = { sub = CoreSub.make p; untyped } in
+  let ctx = { sub = CoreSub.make p; untyped; binders = Hashtbl.create 256; fn = "" } in
   let env = globals p in
-  List.filter_map
+  let results = List.filter_map
     (function
       | Fun { name; lam = l; src } ->
+          ctx.fn <- name;
           let error =
             try
               ignore (lam ctx env l);
@@ -312,3 +382,7 @@ let program (p : program) : result list =
           Some { name; src = Some src; error }
       | _ -> None)
     p
+  in
+  (results, ctx.binders)
+
+let program (p : program) : result list = fst (program_types p)

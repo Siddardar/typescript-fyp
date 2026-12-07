@@ -1,10 +1,10 @@
 (* Printing the core as JavaScript, to run it.
-
+ 
    The point is to run a translated program next to the original and compare
    what they print: a differential test of the translation (goal 2). So the
    output aims to behave as the original JavaScript does, value for value:
 
-   - a row is a JavaScript object, and a tuple, an anonymous row with only
+   - a row is a JavaScript object, and a tuple, a row tagged Array with only
      positional keys, is an array, as it is at run time in the original;
    - a row's token and its brand fields (is%C) are non-enumerable, so
      console.log shows only the fields the original object has;
@@ -107,8 +107,7 @@ let rec test s t =
   | Token (Row.Tok "Null") -> s ^ " === null"
   | Token (Row.Tok "Undefined") -> s ^ " === undefined"
   | Token (Row.Tok "Array") -> "Array.isArray(" ^ s ^ ")"
-  | Token (Row.Tok "Dict") -> "(" ^ is_object s ^ " && !Array.isArray(" ^ s ^ "))"
-  | Token Row.Anon -> "(" ^ is_object s ^ " && !(__TAG in " ^ s ^ "))"
+  | Token Row.Anon -> "(" ^ is_object s ^ " && !Array.isArray(" ^ s ^ ") && !(__TAG in " ^ s ^ "))"
   | Token (Row.Tok c) ->
       (* A library class's instance has no tag, but is an instance of the
          class of that name. *)
@@ -125,7 +124,9 @@ let rec test s t =
               (access s f.key) c c s c
         | _ -> "(" ^ key_js f.key ^ " in " ^ s ^ " && " ^ test (access s f.key) f.ty ^ ")"
       in
-      let closed = if kind = Row.Closed then [ "Object.keys(" ^ s ^ ").length === " ^ string_of_int (List.length fields) ] else [] in
+      (* A closed row's keys are its user keys, brands among them; __keys
+         counts the same, and leaves out the tag. *)
+      let closed = if kind = Row.Closed then [ "__keys(" ^ s ^ ") === " ^ string_of_int (List.length fields) ] else [] in
       let obj = String.concat " && " ((is_object s :: List.map field fields) @ closed) in
       (* null and undefined are the bare rows of their tokens (decision D2). *)
       if fields = [] then "(" ^ s ^ " == null || " ^ obj ^ ")" else "(" ^ obj ^ ")"
@@ -134,6 +135,118 @@ let rec test s t =
   | Or (a, b) -> "(" ^ test s a ^ " || " ^ test s b ^ ")"
   | Not a -> "!(" ^ test s a ^ ")"
   | Pred (n, _) -> pred_test n ^ "(" ^ s ^ ")"
+
+(* --- instrumented checks ------------------------------------------------------
+
+   In the instrumented mode (goal 2, step 4), the program checks as it runs
+   that each let binder, parameter, and result is in the type the checker
+   gave it. Part of a type no test can decide is checked by what must hold if
+   the type is right: a mut field's contents are in its type (the store
+   invariant), an array's or dictionary's elements in its element type, and a
+   function is a function; a type variable is not checked, and a complement
+   only when its type is decided exactly. So a failed check is a real
+   violation: of the checker, the translation, or a trusted primitive. *)
+
+(* The program's preds, for unfolding a pred in a check. *)
+let instr_preds : (string, string list * ty) Hashtbl.t = Hashtbl.create 8
+
+(* One check function per pred instance, and its body, to print. *)
+let checkers : (string * ty list, string) Hashtbl.t = Hashtbl.create 8
+let checker_bodies : (string * string) list ref = ref []
+let fresh_n = ref 0
+
+let fresh_var () =
+  incr fresh_n;
+  "__x" ^ string_of_int !fresh_n
+
+(* Whether [test] decides t exactly, so its complement may be tested. *)
+let rec exact t =
+  match t with
+  | Top | Bot | Base _ | Lit _ | Token _ -> true
+  | Row { fields; _ } -> List.for_all (fun (f : field) -> f.mode = Imm && (not (CoreSub.phantom f.key)) && exact f.ty) fields
+  | And (a, b) | Or (a, b) -> exact a && exact b
+  | Not a -> exact a
+  | Arrow _ | Forall _ | TVar _ | Pred _ -> false
+
+let is_brand = function Row.Name k -> String.length k > 3 && String.sub k 0 3 = "is%" | _ -> false
+
+let rec deep s t =
+  match t with
+  | Top | TVar _ -> "true"
+  | Arrow _ | Forall _ -> "typeof " ^ s ^ " === \"function\""
+  | Bot | Base _ | Lit _ | Token _ -> test s t
+  | Row { kind; fields } ->
+      let real = List.filter (fun (f : field) -> not (CoreSub.phantom f.key)) fields in
+      let field (f : field) =
+        if is_brand f.key then test s (Row { kind = Row.Open; fields = [ f ] })
+        else if CoreSub.phantom f.key then
+          if f.key = Row.Name "%elem" then
+            let e = fresh_var () in
+            "__elems(" ^ s ^ ", (" ^ e ^ ") => " ^ deep e f.ty ^ ")"
+          else "true"
+        else "(" ^ key_js f.key ^ " in " ^ s ^ " && " ^ deep (access s f.key) f.ty ^ ")"
+      in
+      let closed = if kind = Row.Closed then [ "__keys(" ^ s ^ ") === " ^ string_of_int (List.length real) ] else [] in
+      let obj = String.concat " && " ((is_object s :: List.map field fields) @ closed) in
+      if real = [] then "(" ^ s ^ " == null || " ^ obj ^ ")" else "(" ^ obj ^ ")"
+  | And (a, b) -> "(" ^ deep s a ^ " && " ^ deep s b ^ ")"
+  | Or (a, b) -> "(" ^ deep s a ^ " || " ^ deep s b ^ ")"
+  | Not a -> if exact a then "!(" ^ test s a ^ ")" else "true"
+  | Pred (n, args) -> (
+      match Hashtbl.find_opt checkers (n, args) with
+      | Some f -> f ^ "(" ^ s ^ ")"
+      | None -> (
+          match Hashtbl.find_opt instr_preds n with
+          | None -> "true"
+          | Some (params, body) ->
+              let f = "__chk" ^ string_of_int (Hashtbl.length checkers) in
+              Hashtbl.replace checkers (n, args) f;
+              let body = CoreSub.subst (List.combine params args) body in
+              (* A value reached again is assumed in the type: a cyclic
+                 structure is checked once around. *)
+              let code =
+                "function " ^ f ^ "(v) {\n  if (typeof v === \"object\" && v !== null) { if (__seen.has(v)) return true; __seen.add(v); }\n  return "
+                ^ deep "v" body ^ ";\n}\n"
+              in
+              checker_bodies := (f, code) :: !checker_bodies;
+              f ^ "(" ^ s ^ ")"))
+
+let instrument_prelude =
+  {|// --- instrumented checks ---
+class InstrumentError extends Error { constructor(m) { super(m); this.name = "InstrumentError"; } }
+let __seen = new Set();
+function __show(v) {
+  try { const s = JSON.stringify(v); return s === undefined ? String(v) : s; } catch (e) { return String(v); }
+}
+function __check(v, f, what) {
+  __seen = new Set();
+  if (!f(v)) throw new InstrumentError(what + ", but it is " + __show(v));
+  return v;
+}
+// Every element of an array, or value of a dictionary.
+function __elems(v, f) {
+  if (Array.isArray(v)) return v.every((e) => f(e));
+  if (typeof v === "object" && v !== null) return Object.values(v).every((e) => f(e));
+  return true;
+}
+|}
+
+(* The state of an instrumented print: the binders' types, by function and
+   name (CoreCheck.program_types); the function being printed; and the result
+   types of the functions it is inside, innermost first. *)
+let instr : (string * string, ty) Hashtbl.t option ref = ref None
+let instr_fn = ref ""
+let instr_rets : ty list ref = ref []
+
+let check_js v t what = "__check(" ^ v ^ ", (v) => " ^ deep "v" t ^ ", " ^ js_string what ^ ")"
+
+let binder_check x =
+  match !instr with
+  | None -> ""
+  | Some tbl -> (
+      match Hashtbl.find_all tbl (!instr_fn, x) with
+      | [ t ] -> check_js (mangle x) t (!instr_fn ^ ": " ^ x ^ " should be in " ^ CorePrint.show_ty t) ^ ";\n"
+      | _ -> "")
 
 (* --- the runtime ------------------------------------------------------------- *)
 
@@ -161,6 +274,12 @@ function __row(tag, fields) {
   }
   return o;
 }
+// The number of a row's user keys: an array's elements, or an object's own
+// properties, brands included, but not its tag.
+function __keys(v) {
+  if (Array.isArray(v)) return v.length;
+  return Object.getOwnPropertyNames(v).filter((k) => k !== __TAG).length;
+}
 function __skipped(name) {
   return () => { throw new Error("called " + name + ", which the translation skipped"); };
 }
@@ -182,17 +301,33 @@ let rec value = function
   | Lam l -> lam l
 
 and lam l =
-  "((" ^ String.concat ", " (List.map (fun (x, _) -> mangle x) l.params) ^ ") => {\n"
-  ^ expr Ret l.body ^ "})"
+  let params = String.concat ", " (List.map (fun (x, _) -> mangle x) l.params) in
+  match !instr with
+  | None -> "((" ^ params ^ ") => {\n" ^ expr Ret l.body ^ "})"
+  | Some _ ->
+      let checks =
+        List.map (fun (x, t) -> check_js (mangle x) t (!instr_fn ^ ": parameter " ^ x ^ " should be in " ^ CorePrint.show_ty t) ^ ";\n") l.params
+      in
+      instr_rets := l.ret :: !instr_rets;
+      let body = expr Ret l.body in
+      instr_rets := List.tl !instr_rets;
+      "((" ^ params ^ ") => {\n" ^ String.concat "" checks ^ body ^ "})"
 
-and dest_of d v = match d with Ret -> "return " ^ v ^ ";\n" | To x -> mangle x ^ " = " ^ v ^ ";\n" | Drop -> v ^ ";\n"
+and dest_of d v =
+  match d with
+  | Ret -> (
+      match (!instr, !instr_rets) with
+      | Some _, t :: _ -> "return " ^ check_js v t (!instr_fn ^ ": the result should be in " ^ CorePrint.show_ty t) ^ ";\n"
+      | _ -> "return " ^ v ^ ";\n")
+  | To x -> mangle x ^ " = " ^ v ^ ";\n"
+  | Drop -> v ^ ";\n"
 
 and expr d e =
   match e with
   | Val v -> dest_of d (value v)
   | App (f, args) -> dest_of d (value f ^ "(" ^ String.concat ", " (List.map value args) ^ ")")
   | Let ("_", rhs, body) -> expr Drop rhs ^ expr d body
-  | Let (x, rhs, body) -> "let " ^ mangle x ^ ";\n" ^ expr (To x) rhs ^ expr d body
+  | Let (x, rhs, body) -> "let " ^ mangle x ^ ";\n" ^ expr (To x) rhs ^ binder_check x ^ expr d body
   | LetRec (binds, body) ->
       String.concat "" (List.map (fun (f, _, l) -> "const " ^ mangle f ^ " = " ^ lam l ^ ";\n") binds) ^ expr d body
   | New (tok, inits) -> dest_of d (row tok inits)
@@ -209,12 +344,12 @@ and expr d e =
   | Leto (x, rhs, body) ->
       let x' = mangle x in
       "let " ^ x' ^ ";\ntry {\n" ^ expr (To x) rhs ^ "} catch (__e) {\n" ^ x'
-      ^ " = __e instanceof __TE ? __row(\"TE\", [[0, __e.v]]) : __row(\"UE\", [[0, __e]]);\n}\n" ^ expr d body
+      ^ " = __e instanceof __TE ? __row(\"TE\", [[0, __e.v]]) : __row(\"UE\", [[0, __e]]);\n}\n" ^ binder_check x ^ expr d body
 
-(* An anonymous row with only positional keys is an array, as a tuple is. *)
+(* A tuple, a row tagged Array with only positional keys, is an array. *)
 and row tok inits =
   let positional = List.for_all (fun i -> match i.ikey with Row.Pos _ -> true | _ -> false) inits in
-  if tok = Row.Anon && positional && inits <> [] then
+  if tok = Row.Tok "Array" && positional then
     let sorted = List.sort (fun a b -> compare a.ikey b.ikey) inits in
     "[" ^ String.concat ", " (List.map (fun i -> value i.ivalue) sorted) ^ "]"
   else if inits = [] && tok <> Row.Anon then
@@ -234,7 +369,7 @@ and pattern s = function
   | PFields (tok, fs) ->
       let head =
         match tok with
-        | None -> "(typeof " ^ s ^ " === \"object\" && " ^ s ^ " !== null)"
+        | None -> test s (Row { kind = Row.Open; fields = [] })
         | Some t -> test s (Token t)
       in
       List.fold_left
@@ -259,18 +394,34 @@ and match_ d v arms =
 
 (* --- programs ----------------------------------------------------------------- *)
 
-let program (p : program) =
+(* A primitive the JavaScript backend has no implementation of. *)
+exception No_impl of string
+
+(* The program as JavaScript. With [instrument], the binders' types from
+   CoreCheck.program_types, it checks them as it runs. *)
+let program ?instrument (p : program) =
   Hashtbl.reset used_preds;
+  Hashtbl.reset checkers;
+  Hashtbl.reset instr_preds;
+  checker_bodies := [];
+  fresh_n := 0;
+  instr := instrument;
+  instr_rets := [];
+  List.iter (function Pred { name; params; ty } -> Hashtbl.replace instr_preds name (params, ty) | _ -> ()) p;
   let b = Buffer.create 4096 in
   Buffer.add_string b prelude;
+  if instrument <> None then Buffer.add_string b instrument_prelude;
   List.iter
     (function
       | Pred _ -> ()
-      | Prim { name; impl; _ } ->
-          let body = match impl with Some js -> js | None -> "(() => { throw new Error(\"no implementation for " ^ name ^ "\"); })" in
-          Buffer.add_string b ("const " ^ mangle name ^ " = " ^ body ^ ";\n")
+      | Prim { name; host; _ } -> (
+          match JsPrims.impl name host with
+          | Some body -> Buffer.add_string b ("const " ^ mangle name ^ " = " ^ body ^ ";\n")
+          | None -> raise (No_impl name))
       | Global { name; _ } -> Buffer.add_string b ("const " ^ mangle name ^ " = { contents: undefined };\n")
-      | Fun { name; lam = l; _ } -> Buffer.add_string b ("const " ^ mangle name ^ " = " ^ lam l ^ ";\n")
+      | Fun { name; lam = l; _ } ->
+          instr_fn := name;
+          Buffer.add_string b ("const " ^ mangle name ^ " = " ^ lam l ^ ";\n")
       | Skipped { name; _ } -> Buffer.add_string b ("const " ^ mangle name ^ " = __skipped(" ^ js_string name ^ ");\n"))
     p;
   (* The test functions of the preds the program's tests named, and of the
@@ -290,6 +441,8 @@ let program (p : program) =
     end
   in
   emit ();
+  List.iter (fun (_, code) -> Buffer.add_string b code) (List.rev !checker_bodies);
+  instr := None;
   (* Run each file's main, in the order tsc gave the files. *)
   List.iter
     (function

@@ -14,6 +14,10 @@
      no expression yields one, so a location is never a value of a variable.
      A location is created at one type, (A, A) in the body's system, so
      mut k:A meets mut k:B only when A and B are equivalent;
+   - phantom fields, whose keys start with %: an array's element type, a
+     library class's type parameters, a protocol's brand. They exist only in
+     types, so a closed row says nothing about them: no value has them as
+     keys at run time, and closedness is about the keys a value has;
    - named predicates, possibly recursive, unfolded on demand. A predicate
      denotes a least fixpoint (Defn. 4.6), and values are finite, so a test
      that comes back to a type it is already testing assumes it empty, as
@@ -177,11 +181,12 @@ let set_slot c l s =
   { c with present = (label, s) :: rest }
 
 let lacks fields label = not (List.exists (fun (f : field) -> Empty.label_conflict f.key label) fields)
+let phantom = function Row.Name k -> String.length k > 0 && k.[0] = '%' | _ -> false
 
 let inter_row c (kind, fields) =
   let r_closed = kind = Row.Closed in
-  if c.closed && List.exists (fun (f : field) -> find_slot f.key c.present = None) fields then None
-  else if r_closed && List.exists (fun (l, _) -> lacks fields l) c.present then None
+  if c.closed && List.exists (fun (f : field) -> (not (phantom f.key)) && find_slot f.key c.present = None) fields then None
+  else if r_closed && List.exists (fun (l, _) -> (not (phantom l)) && lacks fields l) c.present then None
   else
     Some
       (List.fold_left
@@ -256,17 +261,20 @@ and slot_empty ctx s =
   (match s.vals with None -> true | Some vs -> is_empty ctx (conj vs))
   && match s.locs with None -> true | Some l -> locs_empty ctx l
 
+(* A location always holds a value of its type, as it is created with one, so
+   no location has an empty type. *)
 and locs_empty ctx l =
   match l.eq with
   | a :: others ->
-      List.exists (fun b -> not (equiv ctx a b)) others
+      is_empty ctx a
+      || List.exists (fun b -> not (equiv ctx a b)) others
       || List.exists (fun b -> not (sub ctx a b)) l.le
       || List.exists (fun b -> equiv ctx a b) l.neq
       || List.exists (fun b -> sub ctx a b) l.nle
   | [] ->
       (* Any type below every [le] will do; the largest is their meet. *)
       let m = conj l.le in
-      List.exists (fun b -> sub ctx m b) l.nle
+      is_empty ctx m || List.exists (fun b -> sub ctx m b) l.nle
 
 and row_c_empty ctx c =
   List.exists (fun (_, s) -> slot_empty ctx s) c.present
@@ -286,8 +294,8 @@ and row_diff_empty ctx c negs =
         let c_lacks l = not (List.exists (fun l' -> Empty.label_conflict l' l) present_labels) in
         let covers_nothing =
           (n_closed && not c.closed)
-          || (c.closed && List.exists (fun (f : field) -> c_lacks f.key) fields)
-          || (c.closed && n_closed && List.exists (fun l -> lacks fields l) present_labels)
+          || (c.closed && List.exists (fun (f : field) -> (not (phantom f.key)) && c_lacks f.key) fields)
+          || (c.closed && n_closed && List.exists (fun l -> (not (phantom l)) && lacks fields l) present_labels)
         in
         if covers_nothing then row_diff_empty ctx c rest
         else

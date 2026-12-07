@@ -163,6 +163,15 @@ and pattern j =
 
 let src j = { file = string (field "file" j); line = int (field "line" j) }
 
+let host j =
+  match kind "k" j with
+  | "method" -> Method (string (field "name" j))
+  | "get" -> Get (string (field "name" j))
+  | "call" -> Call (list string (field "path" j))
+  | "value" -> Value (list string (field "path" j))
+  | "new" -> Construct (string (field "name" j))
+  | k -> fail "unknown host member form %S" k
+
 let decl j =
   match kind "d" j with
   | "pred" ->
@@ -176,7 +185,7 @@ let decl j =
           params = list ty (field "params" j);
           rest = Option.map ty (field_opt "rest" j);
           ret = ty (field "ret" j);
-          impl = Option.map string (field_opt "js" j);
+          host = Option.map host (field_opt "host" j);
         }
   | "fun" -> (
       match value (field "lam" j) with

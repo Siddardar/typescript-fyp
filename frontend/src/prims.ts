@@ -4,9 +4,10 @@
 
 import * as C from "./core";
 
-// A primitive's signature, and its JavaScript implementation, which the
-// printer (lib/coreJs.ml) emits as it is. Both are trusted.
-export interface PrimSig { tparams?: string[]; params: C.Ty[]; rest?: C.Ty; ret: C.Ty; js?: string }
+// A primitive's signature, and for a library member, the member it calls.
+// Each backend implements the core's own primitives by name: the JavaScript
+// backend's are in lib/jsPrims.ml.
+export interface PrimSig { tparams?: string[]; params: C.Ty[]; rest?: C.Ty; ret: C.Ty; host?: C.Host }
 
 const F = C.float, S = C.str, B = C.bool, T = C.top, U = C.undefinedTy;
 const a = C.tvar("a"), b = C.tvar("b");
@@ -19,7 +20,7 @@ const sig = (params: C.Ty[], ret: C.Ty): PrimSig => ({ params, ret });
 const poly = (tparams: string[], params: C.Ty[], ret: C.Ty, rest?: C.Ty): PrimSig =>
   rest ? { tparams, params, rest, ret } : { tparams, params, ret };
 
-const PRIMS_RAW: Record<string, PrimSig> = {
+export const PRIMS: Record<string, PrimSig> = {
   "console.log": { params: [], rest: T, ret: U },
   "num.add": sig([F, F], F),
   "num.sub": sig([F, F], F),
@@ -32,6 +33,10 @@ const PRIMS_RAW: Record<string, PrimSig> = {
   "num.gt": sig([F, F], B),
   "num.ge": sig([F, F], B),
   "str.concat": sig([S, S], S),
+  "str.lt": sig([S, S], B),
+  "str.le": sig([S, S], B),
+  "str.gt": sig([S, S], B),
+  "str.ge": sig([S, S], B),
   "prim.eq": sig([T, T], B),
   "prim.neq": sig([T, T], B),
   "bool.not": sig([B], B),
@@ -60,6 +65,10 @@ const PRIMS_RAW: Record<string, PrimSig> = {
   "array.includes": poly(["a"], [ro(a), a], B),
   "array.join": poly(["a"], [ro(a), C.or([S, U])], S),
   "array.slice": poly(["a"], [ro(a), C.or([F, U]), C.or([F, U])], arr(a)),
+  // Both sort the array in place and return it. sort's comparator is
+  // optional: without one, JavaScript compares the elements as strings.
+  "array.sort": poly(["a"], [arr(a), C.or([fn([a, a], F), U])], arr(a)),
+  "array.reverse": poly(["a"], [arr(a)], arr(a)),
   ...callbackPrims(),
   // Dictionaries: objects with an index signature, { [k: string]: T }. A
   // missing key reads as undefined, so get says so; set may add a key.
@@ -101,55 +110,6 @@ function callbackPrims(): Record<string, PrimSig> {
   return out;
 }
 
-// How each primitive runs. A callback primitive of any arity runs the same
-// way: JavaScript passes the element, index, and array, and a function that
-// takes fewer ignores the rest.
-const JS: Record<string, string> = {
-  "console.log": "(...a) => console.log(...a)",
-  "num.add": "(a, b) => a + b",
-  "num.sub": "(a, b) => a - b",
-  "num.mul": "(a, b) => a * b",
-  "num.div": "(a, b) => a / b",
-  "num.mod": "(a, b) => a % b",
-  "num.neg": "(a) => -a",
-  "num.lt": "(a, b) => a < b",
-  "num.le": "(a, b) => a <= b",
-  "num.gt": "(a, b) => a > b",
-  "num.ge": "(a, b) => a >= b",
-  "str.concat": "(a, b) => a + b",
-  "prim.eq": "(a, b) => a === b",
-  "prim.neq": "(a, b) => a !== b",
-  "bool.not": "(a) => !a",
-  "prim.typeof": "(a) => typeof a",
-  "prim.truthy": "(a) => !!a",
-  "str.length": "(s) => s.length",
-  "str.toUpperCase": "(s) => s.toUpperCase()",
-  "str.toLowerCase": "(s) => s.toLowerCase()",
-  "str.trim": "(s) => s.trim()",
-  "num.toFixed": "(n, d) => n.toFixed(d)",
-  "String": "(v) => String(v)",
-  "Number": "(v) => Number(v)",
-  "array.of": "(...xs) => xs",
-  "array.get": "(a, i) => a[i]",
-  "array.set": "(a, i, v) => { a[i] = v; }",
-  "array.length": "(a) => a.length",
-  "array.push": "(a, ...xs) => a.push(...xs)",
-  "array.pop": "(a) => a.pop()",
-  "array.indexOf": "(a, x) => a.indexOf(x)",
-  "array.includes": "(a, x) => a.includes(x)",
-  "array.join": "(a, s) => a.join(s)",
-  "array.slice": "(a, s, e) => a.slice(s, e)",
-  "dict.empty": "() => ({})",
-  "dict.get": "(d, k) => d[k]",
-  "dict.set": "(d, k, v) => { d[k] = v; }",
-};
-for (const m of ["map", "filter", "forEach", "some", "every", "find", "findIndex"])
-  for (const suffix of ["", "/0", "/2", "/3"]) JS[`array.${m}${suffix}`] = `(a, f) => a.${m}(f)`;
-
-export const PRIMS: Record<string, PrimSig> = Object.fromEntries(
-  Object.entries(PRIMS_RAW).map(([name, sig]) => [name, { ...sig, js: JS[name] }]),
-);
-
 // Methods called on a primitive receiver, by the receiver's type.
 export const STRING_METHODS: Record<string, string> = {
   toUpperCase: "str.toUpperCase",
@@ -168,6 +128,8 @@ export const ARRAY_METHODS: Record<string, { prim: string; callback?: boolean; m
   includes: { prim: "array.includes" },
   join: { prim: "array.join" },
   slice: { prim: "array.slice" },
+  sort: { prim: "array.sort" },
+  reverse: { prim: "array.reverse" },
   map: { prim: "array.map", callback: true, mapsTo: true },
   filter: { prim: "array.filter", callback: true },
   forEach: { prim: "array.forEach", callback: true },
@@ -179,6 +141,9 @@ export const ARRAY_METHODS: Record<string, { prim: string; callback?: boolean; m
 
 // Global functions.
 export const GLOBAL_FUNCTIONS: Record<string, string> = { String: "String", Number: "Number" };
+
+// Comparisons of two strings.
+export const STRING_COMPARISONS: Record<string, string> = { "<": "str.lt", "<=": "str.le", ">": "str.gt", ">=": "str.ge" };
 
 // Binary operators on numbers.
 export const NUMBER_OPS: Record<string, string> = {
@@ -198,9 +163,12 @@ const arrayProtocols = (elem: C.Ty): C.Field[] => [
   ...protocolBrand("ArrayLike", elem),
 ];
 
+// A protocol's brand and element are phantom fields, keys starting with %: an
+// array has no such property at run time, so no test may read them, and a
+// closed row says nothing about them (CoreSub).
 export function protocolBrand(name: string, elem: C.Ty): C.Field[] {
   return [
-    { key: C.name(`is%${name}`), mode: "imm", ty: { t: "token", tok: name } },
+    { key: C.name(`%is.${name}`), mode: "imm", ty: { t: "token", tok: name } },
     { key: C.name(`%${name}.T`), mode: "ro", ty: elem },
   ];
 }
@@ -214,16 +182,17 @@ export const LIBRARY_PREDS: Record<string, { params: string[]; ty: C.Ty }> = {
     params: ["a"],
     ty: C.and([{ t: "token", tok: "Array" }, { t: "row", open: true, fields: [{ key: C.name("%elem"), mode: "mut", ty: a }, ...arrayProtocols(a)] }]),
   },
-  // A dictionary, as main_named translates Python's dict: an opaque library
-  // type, with a phantom field for its value type, mut, so Dict is
-  // invariant; ReadonlyDict's is a read-only view, so it is covariant.
+  // A dictionary, as main_named translates Python's dict, with a phantom
+  // field for its value type, mut, so Dict is invariant; ReadonlyDict's is a
+  // read-only view, so it is covariant. It carries no token of its own: at run
+  // time it is a plain object, which no test can tell from a row tagged "".
   Dict: {
     params: ["a"],
-    ty: C.and([{ t: "token", tok: "Dict" }, { t: "row", open: true, fields: [{ key: C.name("%elem"), mode: "mut", ty: a }] }]),
+    ty: C.and([C.anon, { t: "row", open: true, fields: [{ key: C.name("%elem"), mode: "mut", ty: a }] }]),
   },
   ReadonlyDict: {
     params: ["a"],
-    ty: C.and([{ t: "token", tok: "Dict" }, { t: "row", open: true, fields: [{ key: C.name("%elem"), mode: "ro", ty: a }] }]),
+    ty: C.and([C.anon, { t: "row", open: true, fields: [{ key: C.name("%elem"), mode: "ro", ty: a }] }]),
   },
   ReadonlyArray: {
     params: ["a"],

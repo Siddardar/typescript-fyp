@@ -127,10 +127,52 @@ let () =
   check "a match that misses a case is refused" (refused [ fn [ ("x", x) ] str (Match (v "x", [ (PType str, Val (v "x")) ])) ]);
   check "a match narrows the scrutinee in each arm"
     (ok [ fn [ ("x", x) ] float (Match (v "x", [ (PType str, Val (Num 0.)); (PWild, Val (v "x")) ])) ]);
-  check "a match on a mut field's contents cannot be exhaustive (Rule 5.1)"
+  check "a match splitting a mut field's contents is refused (Rule 5.1)"
     (refused
        [ fn [ ("c", cell) ] Top
            (Match (v "c", [ (PFields (None, [ (Row.Name "v", PType str) ]), Val Undefined); (PFields (None, [ (Row.Name "v", PType float) ]), Val Undefined) ])) ]);
+  (* Rule 5.1: a test splits only an immutable field's contents. *)
+  let kind ty = row [ field ~mode:Ro "kind" ty ] in
+  check "a test of a mut field's contents is refused"
+    (refused [ fn [ ("s", row [ field ~mode:Mut "kind" str ]) ] Top (Cast (kind (lit "circle"), v "s")) ]);
+  check "a test of a field the type does not mention is refused"
+    (refused [ fn [ ("s", Not te) ] Top (Cast (kind (lit "circle"), v "s")) ]);
+  check "a test of an immutable field's contents is accepted"
+    (ok [ fn [ ("s", row [ field "kind" str ]) ] Top (Cast (kind (lit "circle"), v "s")) ]);
+  check "a presence test passes every value, so it is accepted on a mut field"
+    (ok [ fn [ ("s", row [ field ~mode:Mut "kind" str ]) ] Top (Cast (kind (Not te), v "s")) ]);
+  check "a pattern on a mut field's contents is refused"
+    (refused
+       [ fn [ ("s", row [ field ~mode:Mut "kind" str ]) ] Top (Match (v "s", [ (PFields (None, [ (Row.Name "kind", PType (lit "circle")) ]), Val Undefined); (PWild, Val Undefined) ])) ]);
+  (* A union whose mut tags are disjoint: each member's tag location holds
+     one literal only, so a test of the tag decides the member. *)
+  let member tag rest = And (anon, row ([ field ~mode:Mut "kind" (lit tag) ] @ rest)) in
+  let shape = Or (member "circle" [ field ~mode:Mut "r" float ], member "square" [ field ~mode:Mut "side" float ]) in
+  check "a test of a mut tag that each member decides narrows the object"
+    (ok
+       [ fn [ ("s", shape) ] float
+           (Match (v "s", [ (PFields (None, [ (Row.Name "kind", PType (lit "circle")) ]), Read (v "s", Row.Name "r")); (PWild, Read (v "s", Row.Name "side")) ])) ]);
+  check "a member of the union cannot be passed where its tag may be rewritten"
+    (refused
+       [ fn [ ("s", shape); ("retag", Arrow ([ And (anon, row [ field ~mode:Mut "kind" (Or (lit "circle", lit "square")) ]) ], Top)) ] Top
+           (App (v "retag", [ v "s" ])) ]);
+  let view tag rest = And (anon, row ([ field ~mode:Ro "tag" (lit tag) ] @ rest)) in
+  check "a read-only view of a tag that each member decides narrows the object"
+    (ok
+       [ fn [ ("p", Or (view "dog" [ field ~mode:Mut "bark" str ], view "cat" [ field ~mode:Mut "meow" str ])) ] str
+           (Match (v "p", [ (PFields (None, [ (Row.Name "tag", PType (lit "dog")) ]), Read (v "p", Row.Name "bark")); (PWild, Read (v "p", Row.Name "meow")) ])) ]);
+  check "a location of empty type does not exist"
+    (empty (And (row [ field ~mode:Ro "tag" (lit "cat") ], row [ field ~mode:Ro "tag" (lit "dog") ])));
+  check "a cast naming an immutable field that is not a brand is refused"
+    (refused [ fn [ ("s", row [ field "kind" str ]) ] Top (Cast (row [ field "kind" (lit "circle") ], v "s")) ]);
+  check "a brand built mutable is refused"
+    (refused [ fn [] Top (Let ("t", New (Row.Tok "Dog", []), new_row [ ("is%Dog", Mut, tok "Dog", v "t"); ("breed", Mut, str, Str "lab") ])) ]);
+  (* Tuples are arrays (tok(Array)); phantom fields are no keys. *)
+  let tuple = And (tok "Array", row ~closed:true [ pos 0 float; pos 1 float ]) in
+  let array_like = And (tok "Array", row [ field ~mode:Mut "%elem" float ]) in
+  check "a tuple and an array of the same length are not disjoint" (not (empty (And (tuple, array_like))));
+  check "a cast may not read a phantom field"
+    (refused [ fn [ ("x", array_like) ] Top (Cast (row [ field ~mode:Ro "%elem" float ], v "x")) ]);
   (* Cast: discriminant types only (Corollary 6.5). *)
   check "a cast narrows" (ok [ fn [ ("x", x) ] str (Cast (str, v "x")) ]);
   check "a cast to a mut field's type is refused" (refused [ fn [ ("x", Top) ] Top (Cast (row [ field ~mode:Mut "v" str ], v "x")) ]);
