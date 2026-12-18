@@ -24,6 +24,7 @@ import * as ts from "typescript";
 import * as C from "./core";
 import { Fresh, Globals, stem } from "./names";
 import { ARRAY_METHODS, GLOBAL_FUNCTIONS, NUMBER_METHODS, NUMBER_OPS, PRIMS, PrimSig, STRING_COMPARISONS, STRING_METHODS } from "./prims";
+import { NoOriginal, originalConstructor, originalFunction, originalMain, originalMethod } from "./original";
 import { NarrowEntry, Report } from "./report";
 import { brand, classMembers, dictInfo, isLibSymbol as fromLibrary, isLibraryClass, members, Types, Unsupported, isReadonly, isClassReadonly } from "./types";
 
@@ -144,39 +145,83 @@ interface Method { instance: ts.Type; self: C.Ty; classTparams: string[] }
 export interface Ctx {
   checker: ts.TypeChecker; globals: Globals; types: Types; report: Report;
   prims: Map<string, PrimSig>;
-  globalVars: Map<ts.Symbol, string>;  // top-level variables functions read: cells
+  globalVars: Map<ts.Symbol, string>;  // top-level variables functions read, or a module exports: cells
+  defaults: Map<ts.Node, string>;  // export default <expression>: the cell main writes it to
+  // For each translated function, how to get its original code, should it
+  // be skipped later (skipDependents).
+  originals: Map<string, () => C.Original>;
+}
+
+// How the program is written out: where tsc would write each file, and in
+// which module format.
+export interface Emit {
+  out(file: ts.SourceFile): string;
+  format(file: ts.SourceFile): "cjs" | "esm";
+}
+
+// A skipped function's original code, if it can run (original.ts), and the
+// skip entry's note on it.
+function withOriginal(ctx: Ctx, name: string, get: () => C.Original): C.Original | undefined {
+  try {
+    const o = get();
+    ctx.report.runs.set(name, "runs its original code");
+    return o;
+  } catch (e) {
+    if (!(e instanceof NoOriginal)) throw e;
+    ctx.report.runs.set(name, `does not run: ${e.message}`);
+    return undefined;
+  }
 }
 
 // --- the program ------------------------------------------------------------------
 
-export function translateProgram(program: ts.Program, report: Report): C.Program {
+export function translateProgram(program: ts.Program, report: Report, emit: Emit): C.Program {
   const checker = program.getTypeChecker();
   const globals = new Globals();
   const types = new Types(checker, globals);
   const files = program.getSourceFiles()
     .filter((f) => !f.isDeclarationFile && !program.isSourceFileFromExternalLibrary(f));
 
-  // Name every top-level function first, so calls across files resolve.
+  // Name every top-level function first, so calls across files resolve. A
+  // default-exported function without a name is default%<file>.
   for (const file of files)
     for (const s of file.statements)
-      if (ts.isFunctionDeclaration(s) && s.name && s.body) globals.declare(s, s.name.text, file.fileName);
+      if (ts.isFunctionDeclaration(s) && s.body) globals.declare(s, s.name?.text ?? `default%${stem(file.fileName)}`, file.fileName);
 
   const globalVars = findGlobals(files, checker, globals);
-  const ctx: Ctx = { checker, globals, types, report, prims: new Map(), globalVars };
+  const ctx: Ctx = { checker, globals, types, report, prims: new Map(), globalVars, defaults: new Map(), originals: new Map() };
 
   const cells: C.Decl[] = [];
   for (const [sym, name] of globalVars) {
     const decl = sym.valueDeclaration!;
     const src = { file: report.file(decl.getSourceFile().fileName), line: lineOf(decl) };
+    // Undefined until main initializes it: a read before then fails its cast,
+    // where JavaScript throws a ReferenceError. A type the core has no
+    // counterpart for, such as symbol, is Top: translated code reading it
+    // must cast what it reads, and original code still has the cell.
+    let ty: C.Ty;
     try {
-      // Undefined until main initializes it: a read before then fails its cast,
-      // where JavaScript throws a ReferenceError.
-      cells.push({ d: "global", name, ty: C.or([types.ty(checker.getTypeOfSymbol(sym)), C.undefinedTy]), src });
+      ty = C.or([types.ty(checker.getTypeOfSymbol(sym)), C.undefinedTy]);
     } catch (e) {
       if (!(e instanceof Unsupported)) throw e;
-      globalVars.delete(sym);
+      ty = C.top;
     }
+    cells.push({ d: "global", name, ty, src });
   }
+
+  // export default <expression> exports the value it has when the file's
+  // top-level code runs: a cell that code writes.
+  for (const file of files)
+    for (const s of file.statements)
+      if (ts.isExportAssignment(s) && !s.isExportEquals) {
+        const name = globals.declare(s, `default%${stem(file.fileName)}`, file.fileName);
+        try {
+          cells.push({ d: "global", name, ty: C.or([types.ty(checker.getTypeAtLocation(s.expression)), C.undefinedTy]), src: { file: report.file(file.fileName), line: lineOf(s) } });
+          ctx.defaults.set(s, name);
+        } catch (e) {
+          if (!(e instanceof Unsupported)) throw e;
+        }
+      }
 
   const funs: C.Decl[] = [];
   for (const file of files) {
@@ -213,25 +258,150 @@ export function translateProgram(program: ts.Program, report: Report): C.Program
     if (p.host) d.host = p.host;
     return d;
   });
-  skipDependents(funs, [...prims, ...cells], report);
-  return { decls: [...types.decls(), ...prims, ...cells, ...funs] };
+  skipDependents(ctx, funs, [...prims, ...cells], report);
+  dropDanglingOriginals(ctx, funs, cells);
+  const modules = files.map((f) => moduleOf(ctx, f, files, emit, funs));
+  return { decls: [...types.decls(), ...prims, ...cells, ...funs, ...modules] };
+}
+
+// An original that names something the output does not define cannot run.
+function dropDanglingOriginals(ctx: Ctx, funs: C.Decl[], cells: C.Decl[]): void {
+  const defined = new Set([...funs, ...cells].map((d) => d.d === "module" ? "" : d.name));
+  for (const d of funs)
+    if (d.d === "skipped" && d.original) {
+      const missing = d.original.refs.find((r) => "name" in r && !defined.has(r.name));
+      if (missing && "name" in missing) {
+        delete d.original;
+        ctx.report.runs.set(d.name, `does not run: it uses ${missing.name}, which the output does not define`);
+      }
+    }
+}
+
+// A source file as a module: where it is written, its format, what it loads
+// in what order, and what it exports.
+function moduleOf(ctx: Ctx, file: ts.SourceFile, files: readonly ts.SourceFile[], emit: Emit, funs: C.Decl[]): C.Module {
+  const ch = ctx.checker;
+  const rel = ctx.report.file(file.fileName);
+  const main = ctx.globals.of(file);
+  const out: C.Module = {
+    d: "module", file: rel, root: ctx.report.root, out: ctx.report.file(emit.out(file)),
+    format: ts.isExternalModule(file) ? emit.format(file) : "script",
+    imports: [], exports: [],
+  };
+  if (main && funs.some((d) => d.d !== "module" && d.name === main)) out.main = main;
+  if (out.format === "script") return out;
+  // Where a module specifier leads: a program file, or a module outside the program.
+  const target = (spec: ts.Expression): { file: string } | { module: string } | undefined => {
+    if (!ts.isStringLiteral(spec)) return undefined;
+    const sf = ch.getSymbolAtLocation(spec)?.valueDeclaration;
+    if (sf && ts.isSourceFile(sf) && files.includes(sf)) return { file: ctx.report.file(sf.fileName) };
+    return { module: spec.text };
+  };
+  // tsc drops an import whose bindings are used only as types.
+  const uses = valueUses(ch, file);
+  for (const s of file.statements) {
+    if (ts.isImportDeclaration(s)) {
+      const c = s.importClause;
+      const bindings: ts.Identifier[] = [];
+      if (c && !c.isTypeOnly) {
+        if (c.name) bindings.push(c.name);
+        if (c.namedBindings && ts.isNamespaceImport(c.namedBindings)) bindings.push(c.namedBindings.name);
+        if (c.namedBindings && ts.isNamedImports(c.namedBindings))
+          for (const el of c.namedBindings.elements) if (!el.isTypeOnly) bindings.push(el.name);
+      }
+      const kept = !c || bindings.some((b) => { const sym = ch.getSymbolAtLocation(b); return !!sym && uses.has(sym); });
+      const t = kept && target(s.moduleSpecifier);
+      if (t) out.imports.push(t);
+    } else if (ts.isExportDeclaration(s) && s.moduleSpecifier && !s.isTypeOnly) {
+      const t = target(s.moduleSpecifier);
+      if (t) out.imports.push(t);
+    }
+  }
+  const moduleSym = ch.getSymbolAtLocation(file);
+  for (const e of moduleSym ? ch.getExportsOfModule(moduleSym) : []) {
+    const x = exportOf(ctx, e, files);
+    if (x) out.exports.push(x);
+  }
+  return out;
+}
+
+// The aliases a file uses as values, as an import keeps them.
+function valueUses(ch: ts.TypeChecker, file: ts.SourceFile): Set<ts.Symbol> {
+  const out = new Set<ts.Symbol>();
+  const visit = (n: ts.Node): void => {
+    if (ts.isImportDeclaration(n) || (ts.isTypeNode(n) && !ts.isExpressionWithTypeArguments(n))
+      || ts.isInterfaceDeclaration(n) || ts.isTypeAliasDeclaration(n)) return;
+    if (ts.isIdentifier(n)) {
+      const sym = ts.isShorthandPropertyAssignment(n.parent) && n.parent.name === n ? ch.getShorthandAssignmentValueSymbol(n.parent)
+        : ts.isExportSpecifier(n.parent) ? ch.getExportSpecifierLocalTargetSymbol(n.parent) : ch.getSymbolAtLocation(n);
+      if (sym && sym.flags & ts.SymbolFlags.Alias) out.add(sym);
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(file);
+  return out;
+}
+
+// What an exported name is in the output, if it is a value.
+function exportOf(ctx: Ctx, e: ts.Symbol, files: readonly ts.SourceFile[]): C.Export | undefined {
+  const ch = ctx.checker;
+  const name = e.name;
+  const spec = e.declarations?.[0];
+  // export { x } from "pkg", from a module outside the program.
+  if (spec && ts.isExportSpecifier(spec) && spec.parent.parent.moduleSpecifier) {
+    const m = spec.parent.parent.moduleSpecifier;
+    const sf = ts.isStringLiteral(m) ? ch.getSymbolAtLocation(m)?.valueDeclaration : undefined;
+    if (ts.isStringLiteral(m) && !(sf && ts.isSourceFile(sf) && files.includes(sf)))
+      return spec.isTypeOnly ? undefined : { name, value: { module: m.text, path: [(spec.propertyName ?? spec.name).text] } };
+  }
+  const sym = e.flags & ts.SymbolFlags.Alias ? ch.getAliasedSymbol(e) : e;
+  if (!(sym.flags & ts.SymbolFlags.Value)) return undefined;
+  // An overloaded function's implementation is its declaration with a body.
+  const d = sym.declarations?.find((x) => ts.isFunctionDeclaration(x) && x.body) ?? sym.valueDeclaration ?? sym.declarations?.[0];
+  if (!d || !files.includes(d.getSourceFile())) return undefined;
+  if (ts.isExportAssignment(d)) {
+    const cell = ctx.defaults.get(d);
+    return cell ? { name, cell } : undefined;
+  }
+  if (ts.isFunctionDeclaration(d)) {
+    const core = ctx.globals.of(d);
+    return core ? { name, value: { name: core } } : undefined;
+  }
+  if (ts.isVariableDeclaration(d)) {
+    const cell = ctx.globalVars.get(sym);
+    return cell ? { name, cell } : undefined;
+  }
+  if (ts.isClassDeclaration(d)) return { name, class: ctx.globals.typeName(sym) };
+  if (ts.isEnumDeclaration(d)) {
+    const members: [string, number | string][] = [];
+    for (const m of d.members) {
+      const v = ch.getConstantValue(m);
+      if (v === undefined || !ts.isIdentifier(m.name)) return undefined;
+      members.push([m.name.text, v]);
+    }
+    return { name, enum: members };
+  }
+  return undefined;
 }
 
 // A function that uses a top-level name with no declaration, or one skipped
 // without a signature, cannot be checked, so it is skipped too, keeping its
 // own signature for its callers; and so on, until nothing changes. Then the
 // report counts as translated only what the checker can check.
-function skipDependents(decls: C.Decl[], others: C.Decl[], report: Report): void {
+function skipDependents(ctx: Ctx, decls: C.Decl[], others: C.Decl[], report: Report): void {
   for (let changed = true; changed; ) {
     changed = false;
-    const known = new Set<string>([...others, ...decls].filter((d) => d.d !== "skipped" || d.ty).map((d) => d.name));
+    const known = new Set<string>([...others, ...decls].filter((d) => d.d !== "module" && (d.d !== "skipped" || d.ty)).map((d) => (d as { name: string }).name));
     decls.forEach((d, i) => {
       if (d.d !== "fun") return;
       const missing = [...usedNames(d.lam)].find((x) => !known.has(x));
       if (!missing) return;
       const reason = `uses ${missing}, which was not translated`;
       const arrow: C.Ty = { t: "arrow", params: d.lam.params.map((p) => p.ty), ret: d.lam.ret };
+      const get = ctx.originals.get(d.name);
+      const original = get && withOriginal(ctx, d.name, get);
       decls[i] = { d: "skipped", name: d.name, ty: d.lam.tparams?.length ? { t: "forall", vars: d.lam.tparams, body: arrow } : arrow, reason, src: d.src };
+      if (original) decls[i] = { ...decls[i], original } as C.Decl;
       report.translated = report.translated.filter((n) => n !== d.name);
       report.skips.push({ name: d.name, src: `${d.src.file}:${d.src.line}`, reason });
       changed = true;
@@ -295,6 +465,14 @@ function findGlobals(files: readonly ts.SourceFile[], checker: ts.TypeChecker, g
     ts.forEachChild(n, (c) => visit(c, inside));
   };
   for (const file of files) visit(file, false);
+  // A variable a module exports is read from outside it: a cell too.
+  for (const file of files) {
+    const m = checker.getSymbolAtLocation(file);
+    for (const e of m ? checker.getExportsOfModule(m) : []) {
+      const sym = e.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(e) : e;
+      if (top.has(sym)) used.add(sym);
+    }
+  }
   const out = new Map<ts.Symbol, string>();
   for (const sym of used) {
     const d = top.get(sym)!;
@@ -313,6 +491,12 @@ function findGlobals(files: readonly ts.SourceFile[], checker: ts.TypeChecker, g
   return out;
 }
 
+// Whether a signature's last parameter is a rest parameter.
+function hasRest(sig: ts.Signature): boolean {
+  const d = sig.parameters.at(-1)?.valueDeclaration;
+  return !!d && ts.isParameter(d) && !!d.dotDotDotToken;
+}
+
 function isStatic(m: ts.ClassElement): boolean {
   return !!(ts.getCombinedModifierFlags(m as ts.Declaration) & ts.ModifierFlags.Static);
 }
@@ -320,10 +504,11 @@ function isStatic(m: ts.ClassElement): boolean {
 function translateFunction(ctx: Ctx, decl: ts.FunctionDeclaration): C.Decl {
   const file = decl.getSourceFile();
   const src = { file: ctx.report.file(file.fileName), line: lineOf(decl) };
-  if (!decl.name || !decl.body) {
-    return { d: "skipped", name: "%anonymous", reason: "function without a name or body", src };
+  if (!decl.body) {
+    return { d: "skipped", name: "%anonymous", reason: "function without a body", src };
   }
-  const name = ctx.globals.declare(decl, decl.name.text, file.fileName);
+  const name = ctx.globals.declare(decl, decl.name?.text ?? `default%${stem(file.fileName)}`, file.fileName);
+  ctx.originals.set(name, () => originalFunction(ctx, decl));
   try {
     suppressed(decl);
     const lam = new FunctionTranslator(ctx, decl).lam(new Env());
@@ -336,7 +521,8 @@ function translateFunction(ctx: Ctx, decl: ts.FunctionDeclaration): C.Decl {
     try { ty = ctx.types.signature(sig); } catch { ty = undefined; }
     const reason = e.node ? `${e.construct} (line ${lineOf(e.node)})` : e.construct;
     ctx.report.skips.push({ name, src: ctx.report.where(decl), reason });
-    return ty ? { d: "skipped", name, ty, reason, src } : { d: "skipped", name, reason, src };
+    const original = withOriginal(ctx, name, () => originalFunction(ctx, decl));
+    return { d: "skipped", name, ...(ty ? { ty } : {}), reason, src, ...(original ? { original } : {}) };
   }
 }
 
@@ -344,6 +530,7 @@ function translateFunction(ctx: Ctx, decl: ts.FunctionDeclaration): C.Decl {
 function translateMain(ctx: Ctx, file: ts.SourceFile, body: ts.Statement[]): C.Decl {
   const name = ctx.globals.declare(file, `main%${stem(file.fileName)}`, file.fileName);
   const src = { file: ctx.report.file(file.fileName), line: lineOf(body[0]) };
+  ctx.originals.set(name, () => originalMain(ctx, body, ctx.defaults));
   try {
     for (const s of body) suppressed(s);
     const lam = new FunctionTranslator(ctx, body).lam(new Env());
@@ -353,7 +540,8 @@ function translateMain(ctx: Ctx, file: ts.SourceFile, body: ts.Statement[]): C.D
     if (!(e instanceof Unsupported)) throw e;
     const reason = e.node ? `${e.construct} (line ${lineOf(e.node)})` : e.construct;
     ctx.report.skips.push({ name, src: ctx.report.where(body[0]), reason });
-    return { d: "skipped", name, ty: { t: "arrow", params: [], ret: C.undefinedTy }, reason, src };
+    const original = withOriginal(ctx, name, () => originalMain(ctx, body, ctx.defaults));
+    return { d: "skipped", name, ty: { t: "arrow", params: [], ret: C.undefinedTy }, reason, src, ...(original ? { original } : {}) };
   }
 }
 
@@ -398,6 +586,7 @@ function translateClass(ctx: Ctx, decl: ts.ClassDeclaration): C.Decl[] {
     if (!ts.isMethodDeclaration(m) || !m.body || !ts.isIdentifier(m.name)) continue;
     const isStatic = !!(ts.getCombinedModifierFlags(m) & ts.ModifierFlags.Static);
     const name = isStatic ? `${cls}%static%${m.name.text}` : `${cls}%${m.name.text}`;
+    ctx.originals.set(name, () => originalMethod(ctx, m));
     try {
       suppressed(m);
       const lam = new FunctionTranslator(ctx, m, new Fresh(), isStatic ? undefined : method).lam(new Env());
@@ -405,7 +594,9 @@ function translateClass(ctx: Ctx, decl: ts.ClassDeclaration): C.Decl[] {
       out.push({ d: "fun", name, lam, src: src(m) });
     } catch (e) {
       if (!(e instanceof Unsupported)) throw e;
-      out.push(skip(name, m, e));
+      const d = skip(name, m, e);
+      const original = withOriginal(ctx, name, () => originalMethod(ctx, m));
+      out.push(original ? { ...d, original } as C.Decl : d);
     }
   }
   const ctor = decl.members.find(ts.isConstructorDeclaration);
@@ -421,7 +612,25 @@ function translateClass(ctx: Ctx, decl: ts.ClassDeclaration): C.Decl[] {
     }
   } catch (e) {
     if (!(e instanceof Unsupported)) throw e;
-    out.push(skip(`${cls}%new`, ctor ?? decl, e));
+    const name = `${cls}%new`;
+    const d = skip(name, ctor ?? decl, e);
+    if (ts.getCombinedModifierFlags(decl) & ts.ModifierFlags.Abstract) {
+      out.push(d);
+    } else {
+      // Its original code builds the instance, so callers keep the
+      // constructor's signature, trusted as any skipped function's is.
+      let ty: C.Ty | undefined;
+      try {
+        const sig = ch.getSignaturesOfType(ch.getTypeOfSymbol(sym), ts.SignatureKind.Construct)[0];
+        ty = sig && ctx.types.signature(sig);
+      } catch (e2) {
+        if (!(e2 instanceof Unsupported)) throw e2;
+      }
+      let methods: string[] = [];
+      try { methods = classMembers(decl).filter((m) => m.method).map((m) => m.name); } catch { methods = []; }
+      const original = withOriginal(ctx, name, () => originalConstructor(ctx, decl, cls, methods));
+      out.push({ ...d, ...(ty && original ? { ty } : {}), ...(original ? { original } : {}) } as C.Decl);
+    }
   }
   return out;
 }
@@ -437,18 +646,19 @@ function hasNoCheck(file: ts.SourceFile): boolean {
 function uncheckedFile(ctx: Ctx, file: ts.SourceFile): C.Decl[] {
   const reason = "in a file with // @ts-nocheck, which tsc does not check";
   const out: C.Decl[] = [];
-  const skip = (name: string, node: ts.Node) => {
+  const skip = (name: string, node: ts.Node, get?: () => C.Original) => {
     ctx.report.skips.push({ name, src: ctx.report.where(node), reason });
-    out.push({ d: "skipped", name, reason, src: { file: ctx.report.file(file.fileName), line: lineOf(node) } });
+    const original = get && withOriginal(ctx, name, get);
+    out.push({ d: "skipped", name, reason, src: { file: ctx.report.file(file.fileName), line: lineOf(node) }, ...(original ? { original } : {}) });
   };
-  let main = false;
+  const top: ts.Statement[] = [];
   for (const s of file.statements) {
-    if (ts.isFunctionDeclaration(s) && s.name) skip(ctx.globals.declare(s, s.name.text, file.fileName), s);
+    if (ts.isFunctionDeclaration(s) && s.body) skip(ctx.globals.declare(s, s.name?.text ?? `default%${stem(file.fileName)}`, file.fileName), s, () => originalFunction(ctx, s));
     else if (ts.isClassDeclaration(s) && s.name) skip(`${s.name.text}%new`, s);
     else if (!(ts.isTypeAliasDeclaration(s) || ts.isInterfaceDeclaration(s) || ts.isImportDeclaration(s)
-      || ts.isExportDeclaration(s) || ts.isEmptyStatement(s) || ts.isEnumDeclaration(s))) main = true;
+      || ts.isExportDeclaration(s) || ts.isEmptyStatement(s) || ts.isEnumDeclaration(s) || ts.isFunctionDeclaration(s))) top.push(s);
   }
-  if (main) skip(ctx.globals.declare(file, `main%${stem(file.fileName)}`, file.fileName), file.statements[0]);
+  if (top.length > 0) skip(ctx.globals.declare(file, `main%${stem(file.fileName)}`, file.fileName), file.statements[0], () => originalMain(ctx, top, ctx.defaults));
   return out;
 }
 
@@ -529,6 +739,10 @@ class FunctionTranslator {
       this.hoistVars(node, env, seq);
       return { v: "lam", params: [], ret: this.retTy, body: seq.done(this.block(node, 0, env, end, {})) };
     }
+    // The core cannot suspend a function. (Its original code still runs.)
+    if (ts.canHaveModifiers(node) && ts.getModifiers(node)?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword))
+      throw new Unsupported("an async function", node);
+    if (!ts.isConstructorDeclaration(node) && node.asteriskToken) throw new Unsupported("a generator", node);
     if (!this.method && !this.thisBinding && usesThis(node)) throw new Unsupported("this outside a class method", node);
     const tparams = [...(this.method?.classTparams ?? []), ...(node.typeParameters?.map((p) => p.name.text) ?? [])];
     const params: { x: string; ty: C.Ty }[] = [];
@@ -550,6 +764,7 @@ class FunctionTranslator {
     }
     const lam: C.Lam = { v: "lam", params, ret: this.retTy, body: seq.done(body) };
     if (tparams.length) lam.tparams = tparams;
+    if (node.parameters.at(-1)?.dotDotDotToken) lam.rest = true;
     return lam;
   }
 
@@ -600,7 +815,7 @@ class FunctionTranslator {
           const targs = ch.getTypeArguments(base as ts.TypeReference).slice(0, ((base as ts.TypeReference).target as ts.InterfaceType)?.typeParameters?.length ?? 0);
           let f: C.Value = C.v(`${parent}%fields`);
           if (targs.length) f = seq.bind({ e: "tapp", v: f, tys: targs.map((t) => this.types.ty(t)) });
-          const pf = seq.bind(C.app(f, superArgs));
+          const pf = seq.bind(superCall ? this.appFor(ch.getResolvedSignature(superCall)!, f, superArgs) : C.app(f, superArgs));
           for (const p of ch.getPropertiesOfType(base))
             if (p.flags & ts.SymbolFlags.Property) values.set(p.name, seq.bind({ e: "read", v: pf, key: C.name(p.name) }));
           }
@@ -634,6 +849,7 @@ class FunctionTranslator {
       const ret: C.Ty = C.and([C.anon, { t: "row", open: false, fields: inits.map((i) => ({ key: i.key, mode: "imm", ty: i.ty })) }]);
       const lam: C.Lam = { v: "lam", params, ret, body: seq.done({ e: "new", tok: "", fields: inits }) };
       if (m.classTparams.length) lam.tparams = m.classTparams;
+      if (ctor?.parameters.at(-1)?.dotDotDotToken) lam.rest = true;
       return lam;
     });
   }
@@ -688,7 +904,7 @@ class FunctionTranslator {
       const cls = this.ctx.globals.typeName(m.instance.symbol);
       let ff: C.Value = C.v(`${cls}%fields`);
       if (tvars.length) ff = seq.bind({ e: "tapp", v: ff, tys: tvars });
-      const f = seq.bind(C.app(ff, params.map((p) => C.v(p.x))));
+      const f = seq.bind({ ...C.app(ff, params.map((p) => C.v(p.x))), ...(fields.rest ? { spread: true } : {}) } as C.Expr);
       const cell = this.fresh.temp("self");
       seq.named(cell, { e: "new", tok: "", fields: [{ key: C.name(C.contents), mode: "mut", ty: C.or([m.self, C.undefinedTy]), v: C.undef }] });
       const chain = classChain(ch, m.instance);
@@ -724,14 +940,17 @@ class FunctionTranslator {
         const implArgs = [...implTypeArgs(ch, m.instance, impl).map((t) => this.types.ty(t)), ...own.map(C.tvar)];
         let g: C.Value = C.v(`${this.ctx.globals.typeName(impl.symbol)}%${p.name}`);
         if (implArgs.length) g = body.bind({ e: "tapp", v: g, tys: implArgs });
-        const lam: C.Lam = { v: "lam", params: ys, ret: arrow.ret, body: body.done(C.app(g, [me, ...ys.map((y) => C.v(y.x))])) };
+        const rest = hasRest(sig);
+        const lam: C.Lam = { v: "lam", params: ys, ret: arrow.ret, body: body.done({ ...C.app(g, [me, ...ys.map((y) => C.v(y.x))]), ...(rest ? { spread: true } : {}) } as C.Expr) };
         if (own.length) lam.tparams = own;
+        if (rest) lam.rest = true;
         inits.push({ key: C.name(p.name), mode: "imm", ty: slotTy, v: seq.bind(C.val(lam), "m") });
       }
       const row = seq.bind({ e: "new", tok: "", fields: inits });
       seq.named("_", { e: "write", v: C.v(cell), key: C.name(C.contents), rhs: row });
       const lam: C.Lam = { v: "lam", params, ret: m.self, body: seq.done(C.val(row)) };
       if (m.classTparams.length) lam.tparams = m.classTparams;
+      if (fields.rest) lam.rest = true;
       return lam;
     });
   }
@@ -796,6 +1015,17 @@ class FunctionTranslator {
   }
 
   private stmt(s: ts.Statement, env: Env, rest: Cont, j: Jumps): C.Expr {
+    if (ts.isExportAssignment(s)) {
+      // export default e: e's value when this runs, kept in a cell.
+      const cell = this.ctx.defaults.get(s);
+      if (s.isExportEquals || !cell) throw new Unsupported(s.isExportEquals ? "export =" : "export default of this type", s);
+      const seq = new Seq(this.fresh);
+      const r = this.expr(s.expression, env, seq);
+      const v = this.use(r, this.checker.getTypeAtLocation(s.expression), seq);
+      seq.named("_", { e: "write", v: C.v(cell), key: C.name(C.contents), rhs: v });
+      env.afterWrite(C.contents);
+      return seq.done(rest.run(env));
+    }
     if (ts.isVariableStatement(s)) {
       const seq = new Seq(this.fresh);
       this.varDecls(s.declarationList, env, seq);
@@ -860,10 +1090,24 @@ class FunctionTranslator {
     return seq.done(rest.run(env));
   }
 
+  // m.x, with m a namespace import of a program file: the symbol of x.
+  private namespaceMember(e: ts.PropertyAccessExpression): ts.Symbol | undefined {
+    const m = this.resolved(e.expression);
+    const file = m && m.flags & ts.SymbolFlags.ValueModule ? m.valueDeclaration : undefined;
+    if (!file || !ts.isSourceFile(file) || file.isDeclarationFile) return undefined;
+    return this.resolved(e.name);
+  }
+
+  // The symbol a name refers to, through an import.
+  private resolved(n: ts.Node): ts.Symbol | undefined {
+    const sym = this.checker.getSymbolAtLocation(n);
+    return sym && sym.flags & ts.SymbolFlags.Alias ? this.checker.getAliasedSymbol(sym) : sym;
+  }
+
   // C.f, a static field of a class in the program: its global's symbol.
   private staticField(e: ts.PropertyAccessExpression): ts.Symbol | undefined {
     if (!ts.isIdentifier(e.expression)) return undefined;
-    const cls = this.checker.getSymbolAtLocation(e.expression);
+    const cls = this.resolved(e.expression);
     if (!cls || !(cls.flags & ts.SymbolFlags.Class) || fromLibrary(cls)) return undefined;
     const sym = this.checker.getSymbolAtLocation(e.name);
     return sym && this.ctx.globalVars.has(sym) ? sym : undefined;
@@ -2078,6 +2322,7 @@ class FunctionTranslator {
       }
       return r;
     }
+    if (target.flags & ts.SymbolFlags.ValueModule) throw new Unsupported("a module used as a value", node);
     const fn = this.ctx.globals.of(target.valueDeclaration);
     if (fn) return { v: C.v(fn), decl: [ch.getTypeOfSymbol(target)] };
     if (fromLibrary(target)) throw new Unsupported(`the library value ${target.name} used as a value`, node);
@@ -2132,7 +2377,7 @@ class FunctionTranslator {
     const f = e.name.text;
     const objTs0 = ch.getTypeAtLocation(e.expression);
     const objTs = ts.isOptionalChain(e) ? ch.getNonNullableType(objTs0) : objTs0;
-    const objSym = ch.getSymbolAtLocation(e.expression);
+    const objSym = this.resolved(e.expression);
     // An enum member is its value.
     if (objSym && (objSym.flags & ts.SymbolFlags.Enum || (objSym.flags & ts.SymbolFlags.Alias && ch.getAliasedSymbol(objSym).flags & ts.SymbolFlags.Enum))) {
       // Its type is a literal type holding the value.
@@ -2148,6 +2393,8 @@ class FunctionTranslator {
     }
     const st = this.staticField(e);
     if (st) return this.readSymbol(st, e, env, seq);
+    const member = this.namespaceMember(e);
+    if (member) return this.readSymbol(member, e, env, seq);
     if (ts.isIdentifier(e.expression) && objSym && objSym.flags & ts.SymbolFlags.Class && !fromLibrary(objSym))
       throw new Unsupported("a static field", e);
     const lib = ts.isIdentifier(e.name) ? this.libMember(e.name) : undefined;
@@ -2357,7 +2604,7 @@ class FunctionTranslator {
     if (ts.isPropertyAccessExpression(callee)) {
       const recvExpr = skipParens(callee.expression);
       const m = callee.name.text;
-      const recvSym = ch.getSymbolAtLocation(recvExpr);
+      const recvSym = this.resolved(recvExpr);
       if (ts.isIdentifier(recvExpr) && recvExpr.text === "console" && m === "log" && recvSym && isLibSymbol(recvSym)) {
         const rs = e.arguments.map((a) => this.expr(a, env, seq));
         return { v: this.prim("console.log", rs.map((r) => r.v), seq), decl: [retTs] };
@@ -2382,7 +2629,7 @@ class FunctionTranslator {
         let f: C.Value = C.v(`${this.ctx.globals.typeName(recvSym)}%static%${m}`);
         const targs = ch.getTypeArgumentsForResolvedSignature(sig);
         if (targs?.length) f = seq.bind({ e: "tapp", v: f, tys: targs.map((t) => this.types.ty(t)) });
-        const t = seq.bind(C.app(f, this.packArgs(sig, rs, seq)));
+        const t = seq.bind(this.appFor(sig, f, this.packArgs(sig, rs, seq)));
         env.afterCall();
         return { v: t, decl: members(retTs) };
       }
@@ -2411,9 +2658,15 @@ class FunctionTranslator {
     let f = this.use(rf, ch.getTypeAtLocation(callee), seq);
     const targs = ch.getTypeArgumentsForResolvedSignature(sig);
     if (targs?.length) f = seq.bind({ e: "tapp", v: f, tys: targs.map((t) => this.types.ty(t)) });
-    const t = seq.bind(C.app(f, this.packArgs(sig, rs, seq)));
+    const t = seq.bind(this.appFor(sig, f, this.packArgs(sig, rs, seq)));
     env.afterCall();
     return { v: t, decl: members(retTs) };
+  }
+
+  // A call at signature sig: with a rest parameter, its packed array is
+  // spread, as JavaScript passes rest arguments.
+  private appFor(sig: ts.Signature, f: C.Value, args: C.Value[]): C.Expr {
+    return hasRest(sig) ? { e: "app", f, args, spread: true } : C.app(f, args);
   }
 
   // The arguments of a call, in the callee's shape: a missing optional
@@ -2501,7 +2754,7 @@ class FunctionTranslator {
   private newExpr(e: ts.NewExpression, env: Env, seq: Seq): R {
     const ch = this.checker;
     const callee = skipParens(e.expression);
-    const sym = ts.isIdentifier(callee) ? ch.getSymbolAtLocation(callee) : undefined;
+    const sym = ts.isIdentifier(callee) ? this.resolved(callee) : undefined;
     const sig = ch.getResolvedSignature(e);
     if (!sym || !ts.isIdentifier(callee) || !sig) throw new Unsupported("new of a computed class", e);
     const here = ch.getTypeAtLocation(e);
@@ -2510,7 +2763,7 @@ class FunctionTranslator {
       let f: C.Value = C.v(`${this.ctx.globals.typeName(sym)}%new`);
       const targs = ch.getTypeArgumentsForResolvedSignature(sig);
       if (targs?.length) f = seq.bind({ e: "tapp", v: f, tys: targs.map((t) => this.types.ty(t)) });
-      const t = seq.bind(C.app(f, this.packArgs(sig, rs, seq)));
+      const t = seq.bind(this.appFor(sig, f, this.packArgs(sig, rs, seq)));
       env.afterCall();
       return { v: t, decl: [here] };
     }
@@ -2535,7 +2788,7 @@ class FunctionTranslator {
     const tys = [...implTypeArgs(ch, this.method.instance, impl), ...(ch.getTypeArgumentsForResolvedSignature(sig) ?? [])];
     let f: C.Value = C.v(`${this.ctx.globals.typeName(impl.symbol)}%${m}`);
     if (tys.length) f = seq.bind({ e: "tapp", v: f, tys: tys.map((t) => this.types.ty(t)) });
-    const t = seq.bind(C.app(f, [C.v(this.thisBinding.core), ...this.packArgs(sig, rs, seq)]));
+    const t = seq.bind(this.appFor(sig, f, [C.v(this.thisBinding.core), ...this.packArgs(sig, rs, seq)]));
     env.afterCall();
     return { v: t, decl: members(ch.getReturnTypeOfSignature(sig)) };
   }

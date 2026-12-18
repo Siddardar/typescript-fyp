@@ -71,7 +71,7 @@ let check (p : program) : string list =
     expr where tvs (add_all scope (List.map fst l.params)) l.body
   and expr where tvs scope = function
     | Val v | Raise v | RaiseTE v -> value where tvs scope v
-    | App (f, args) -> List.iter (value where tvs scope) (f :: args)
+    | App (f, args) | AppSpread (f, args) -> List.iter (value where tvs scope) (f :: args)
     | Let (x, rhs, body) | Leto (x, rhs, body) ->
         expr where tvs scope rhs;
         expr where tvs (S.add x scope) body
@@ -110,6 +110,7 @@ let check (p : program) : string list =
           ty name tvs ret
       | Global { name; ty = t; _ } -> ty name S.empty t
       | Fun { name; lam = l; _ } -> lam name S.empty globals l
-      | Skipped { name; ty = t; _ } -> Option.iter (ty name S.empty) t)
+      | Skipped { name; ty = t; _ } -> Option.iter (ty name S.empty) t
+      | Module _ -> ())
     p;
   List.rev !errors

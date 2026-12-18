@@ -54,12 +54,18 @@ type value =
   | Lam of lam
 
 (* [tparams] makes the function polymorphic: Fig. 2's type abstraction
-   Λᾱ. λx. e, written as one node. *)
-and lam = { tparams : string list; params : (string * ty) list; ret : ty; body : expr }
+   Λᾱ. λx. e, written as one node. With [rest], the last parameter, an
+   array, holds the arguments from its position on, as a JavaScript rest
+   parameter does: the core passes it one array (AppSpread), and code
+   outside the core the arguments one by one. *)
+and lam = { tparams : string list; params : (string * ty) list; ret : ty; body : expr; rest : bool }
 
 and expr =
   | Val of value
   | App of value * value list
+  | AppSpread of value * value list
+      (* a call of a function with a rest parameter: the last argument is the
+         array its rest parameter holds, passed as the arguments it holds *)
   | Let of string * expr * expr
   | LetRec of (string * ty * lam) list * expr
   | New of Row.token * init list  (* row construction *)
@@ -109,15 +115,62 @@ type decl =
       (* a cell, {mut contents: ty}, holding undefined until the program's
          main function initializes it *)
   | Fun of { name : string; lam : lam; src : src }
-  | Skipped of { name : string; ty : ty option; reason : string; src : src }
+  | Skipped of { name : string; ty : ty option; reason : string; src : src; original : original option }
       (* a function the translation could not handle. Its body still runs,
-         so it is trusted to respect [ty]; [None] when even its signature
-         could not be translated *)
+         as [original], so it is trusted to respect [ty]; [None] when even
+         its signature could not be translated *)
+  | Module of modul
+      (* a source file: what a backend needs to write it as its own module *)
+
+(* A skipped function's source, as JavaScript, as tsc compiles it: a function
+   expression. Each name it uses from the rest of the program is written
+   __tshl_ref_i, for the i-th of [refs]. With [self], the core passes the
+   function its receiver first, as for a method, and the code reads it as
+   this. *)
+and original = { js : string; refs : ref_ list; self : bool }
+
+(* What original code reaches outside itself: a core name; a member of a
+   module outside the program, such as an npm package, by its path from the
+   module's exports ([] is the module itself); a class's token, the value its
+   brand field holds; or the test of a class's brand, as instanceof. *)
+and ref_ =
+  | Core_name of string
+  | External of { modul : string; path : string list }
+  | Token_of of string
+  | Brand_test of string
+
+and modul = {
+  file : string;  (* as [src.file] gives it *)
+  root : string;  (* the directory [file] and [out] are relative to *)
+  out : string;  (* where tsc would write its JavaScript *)
+  format : format;
+  imports : import list;  (* in source order, for the order modules load in *)
+  exports : export list;
+  main : string option;  (* the function running its top-level code *)
+}
+
+and format = Script | Cjs | Esm  (* no imports or exports; CommonJS; ES modules *)
+and import = Of_file of string | Of_module of string  (* a program file; a module outside it *)
+
+(* An exported name and what it is: a value, the contents of a cell, a class
+   by its core name, or an enum's members. *)
+and export = { ename : string; what : exported }
+
+and exported =
+  | Is_value of ref_
+  | Is_cell of string
+  | Is_class of string
+  | Is_enum of (string * enum_value) list
+
+and enum_value = Enum_num of float | Enum_str of string
 
 type program = decl list
 
 let decl_name = function
   | Pred { name; _ } | Prim { name; _ } | Global { name; _ } | Fun { name; _ } | Skipped { name; _ } -> name
+  | Module m -> "module%" ^ m.file
+
+let modules (p : program) = List.filter_map (function Module m -> Some m | _ -> None) p
 
 (* The row of an untracked exception, UE(v), and its payload's key. *)
 let ue_token = Row.Tok "UE"

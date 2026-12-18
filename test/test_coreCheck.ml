@@ -95,7 +95,7 @@ let () =
 
 (* --- typing rules (Fig. 4, App. D.4) -------------------------------------- *)
 
-let fn ?(tparams = []) params ret body = Fun { name = "f"; src = { file = "t.ts"; line = 1 }; lam = { tparams; params; ret; body } }
+let fn ?(tparams = []) params ret body = Fun { name = "f"; src = { file = "t.ts"; line = 1 }; lam = { tparams; params; ret; body; rest = false } }
 let result decls = match List.rev (CoreCheck.program (preds @ decls)) with r :: _ -> r.CoreCheck.error | [] -> Some "no function"
 let ok decls = result decls = None
 (* VERBOSE=1 prints why each refused program was refused. *)
@@ -196,7 +196,7 @@ let () =
     (ok
        [ fn [] (Or (str, Not te)) (Leto ("o", Raise (Str "boom"), Match (v "o", [ (PFields (Some ue_token, [ (Row.Pos 0, PVar "z") ]), Val (v "z")); (PWild, Val (Str "ok")) ]))) ]);
   (* Inst. *)
-  let id = Fun { name = "id"; src = { file = "t.ts"; line = 1 }; lam = { tparams = [ "a" ]; params = [ ("x", TVar "a") ]; ret = TVar "a"; body = Val (v "x") } } in
+  let id = Fun { name = "id"; src = { file = "t.ts"; line = 1 }; lam = { tparams = [ "a" ]; params = [ ("x", TVar "a") ]; ret = TVar "a"; body = Val (v "x"); rest = false } } in
   check "a generic function checks" (ok [ id ]);
   check "an instantiation applies" (ok [ id; fn [] float (Let ("g", TApp (v "id", [ float ]), App (v "g", [ Num 1. ]))) ]);
   check "an argument of the wrong type is refused" (refused [ id; fn [] float (Let ("g", TApp (v "id", [ float ]), App (v "g", [ Str "s" ]))) ]);

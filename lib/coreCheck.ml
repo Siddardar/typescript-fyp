@@ -237,7 +237,7 @@ and expr ctx env e : binding =
   let ty t = { ty = t; rest = None } in
   match e with
   | Val v -> value ctx env v
-  | App (f, args) ->
+  | App (f, args) | AppSpread (f, args) ->
       let fb = value ctx env f in
       let ps, r =
         match as_arrow ctx fb.ty with Some x -> x | None -> fail "%s is applied but has type %s" (CorePrint.show_value_atom f) (show fb.ty)
@@ -355,10 +355,9 @@ let globals (p : program) =
           let arrow = Arrow (List.map snd l.params, l.ret) in
           Env.add name { ty = (if l.tparams = [] then arrow else Forall (l.tparams, arrow)); rest = None } env
       | Skipped { name; ty = Some t; _ } -> Env.add name { ty = t; rest = None } env
-      | Skipped { ty = None; _ } | Pred _ -> env)
+      | Skipped { ty = None; _ } | Pred _ | Module _ -> env)
     Env.empty p
 
-(* Checks each function of a program, and reports each one's first error. *)
 (* Checks each function of a program, and reports each one's first error, and
    the type of each let and leto binder: a table from the function's name and
    the binder's to its type. A binder whose name repeats in a function has a

@@ -24,7 +24,9 @@ export type Mode = "imm" | "mut" | "ro";
 export interface Field { key: Key; mode: Mode; ty: Ty }
 
 // tparams makes the function polymorphic: Fig. 2's type abstraction.
-export interface Lam { v: "lam"; tparams?: string[]; params: { x: string; ty: Ty }[]; ret: Ty; body: Expr }
+// With rest, the last parameter, an array, holds the arguments from its
+// position on, as a JavaScript rest parameter does.
+export interface Lam { v: "lam"; tparams?: string[]; params: { x: string; ty: Ty }[]; ret: Ty; body: Expr; rest?: boolean }
 
 export type Value =
   | { v: "var"; x: string }
@@ -39,7 +41,7 @@ export interface Init { key: Key; mode: Mode; ty: Ty; v: Value }
 
 export type Expr =
   | { e: "val"; v: Value }
-  | { e: "app"; f: Value; args: Value[] }
+  | { e: "app"; f: Value; args: Value[]; spread?: boolean }  // spread: the last argument is a rest parameter's array
   | { e: "let"; x: string; rhs: Expr; body: Expr }
   | { e: "letrec"; binds: { x: string; ty: Ty; lam: Lam }[]; body: Expr }
   | { e: "new"; tok: string; fields: Init[] }
@@ -75,7 +77,41 @@ export type Decl =
   | { d: "prim"; name: string; tparams?: string[]; params: Ty[]; rest?: Ty; ret: Ty; host?: Host }
   | { d: "global"; name: string; ty: Ty; src: Src }
   | { d: "fun"; name: string; lam: Lam; src: Src }
-  | { d: "skipped"; name: string; ty?: Ty; reason: string; src: Src };
+  | { d: "skipped"; name: string; ty?: Ty; reason: string; src: Src; original?: Original }
+  | Module;
+
+// A skipped function's source, as JavaScript, as tsc compiles it: a function
+// expression. Each name it uses from the rest of the program is written
+// __tshl_ref_i, for the i-th of refs. With self, the core passes the function
+// its receiver first, as for a method, and the code reads it as this.
+export interface Original { js: string; refs: Ref[]; self: boolean }
+
+// What original code reaches outside itself: a core name; a member of a
+// module outside the program, such as an npm package, by its path from the
+// module's exports; a class's token, the value its brand field holds; or the
+// test of a class's brand, as instanceof.
+export type Ref = { name: string } | { module: string; path: string[] } | { token: string } | { brand: string };
+
+// A source file: what a backend needs to write it as its own module.
+export interface Module {
+  d: "module";
+  file: string;  // as Src.file gives it
+  root: string;  // the directory file and out are relative to
+  out: string;  // where tsc would write its JavaScript
+  format: "script" | "cjs" | "esm";
+  imports: ({ file: string } | { module: string })[];  // in source order
+  exports: Export[];
+  main?: string;  // the function running its top-level code
+}
+
+// An exported name and what it is: a value, the contents of a cell, a class
+// by its core name, or an enum's members.
+export type Export = { name: string } & (
+  | { value: Ref }
+  | { cell: string }
+  | { class: string }
+  | { enum: [string, number | string][] }
+);
 
 export interface Program { decls: Decl[] }
 

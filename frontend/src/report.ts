@@ -26,9 +26,12 @@ export class Report {
   narrowings: NarrowEntry[] = [];
   skips: SkipEntry[] = [];
   translated: string[] = [];
+  // For each skipped function, whether the output still runs it, as its
+  // original code, and why not.
+  runs = new Map<string, string>();
   anyCasts = 0;  // casts inserted where a value of type any meets a typed use
 
-  constructor(private checker: ts.TypeChecker, private root: string) {}
+  constructor(private checker: ts.TypeChecker, readonly root: string) {}
 
   where(node: ts.Node): string {
     const sf = node.getSourceFile();
@@ -66,7 +69,9 @@ export class Report {
     const out: string[] = [];
     const total = this.translated.length + this.skips.length;
     out.push(`functions: ${total} (${this.translated.length} translated, ${this.skips.length} skipped)`);
-    for (const s of this.skips) out.push(`  skipped ${s.name} at ${s.src}: ${s.reason}`);
+    for (const s of this.skips) out.push(`  skipped ${s.name} at ${s.src}: ${s.reason}; ${this.runs.get(s.name) ?? "does not run"}`);
+    const running = this.skips.filter((s) => this.runs.get(s.name) === "runs its original code").length;
+    if (this.skips.length > 0) out.push(`skipped functions running their original code: ${running} of ${this.skips.length}`);
     if (this.skips.length > 0) {
       out.push("skip reasons:");
       for (const [reason, n] of count(this.skips.map((s) => s.reason.replace(/ \(line \d+\)$/, ""))))

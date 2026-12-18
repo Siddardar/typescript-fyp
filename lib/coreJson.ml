@@ -118,12 +118,15 @@ and lam j =
     params = list param (field "params" j);
     ret = ty (field "ret" j);
     body = expr (field "body" j);
+    rest = (match field_opt "rest" j with Some b -> bool b | None -> false);
   }
 
 and expr j =
   match kind "e" j with
   | "val" -> Val (value (field "v" j))
-  | "app" -> App (value (field "f" j), list value (field "args" j))
+  | "app" -> (
+      let f = value (field "f" j) and args = list value (field "args" j) in
+      match field_opt "spread" j with Some (`Bool true) -> AppSpread (f, args) | _ -> App (f, args))
   | "let" -> Let (string (field "x" j), expr (field "rhs" j), expr (field "body" j))
   | "letrec" ->
       let bind b =
@@ -172,7 +175,7 @@ let host j =
   | "new" -> Construct (string (field "name" j))
   | k -> fail "unknown host member form %S" k
 
-let decl j =
+let rec decl j =
   match kind "d" j with
   | "pred" ->
       Pred { name = string (field "name" j); params = list_opt string (field_opt "params" j); ty = ty (field "ty" j) }
@@ -198,8 +201,60 @@ let decl j =
           ty = Option.map ty (field_opt "ty" j);
           reason = string (field "reason" j);
           src = src (field "src" j);
+          original = Option.map original (field_opt "original" j);
+        }
+  | "module" ->
+      let format =
+        match string (field "format" j) with
+        | "script" -> Script
+        | "cjs" -> Cjs
+        | "esm" -> Esm
+        | f -> fail "unknown module format %S" f
+      in
+      Module
+        {
+          file = string (field "file" j);
+          root = string (field "root" j);
+          out = string (field "out" j);
+          format;
+          imports = list import (field "imports" j);
+          exports = list export (field "exports" j);
+          main = Option.map string (field_opt "main" j);
         }
   | d -> fail "unknown declaration form %S" d
+
+and ref_ j =
+  match (field_opt "name" j, field_opt "module" j, field_opt "token" j, field_opt "brand" j) with
+  | Some n, None, None, None -> Core_name (string n)
+  | None, Some m, None, None -> External { modul = string m; path = list string (field "path" j) }
+  | None, None, Some c, None -> Token_of (string c)
+  | None, None, None, Some c -> Brand_test (string c)
+  | _ -> fail "a reference names a core name, a module, a token, or a brand"
+
+and original j = { js = string (field "js" j); refs = list ref_ (field "refs" j); self = bool (field "self" j) }
+
+and import j =
+  match (field_opt "file" j, field_opt "module" j) with
+  | Some f, None -> Of_file (string f)
+  | None, Some m -> Of_module (string m)
+  | _ -> fail "an import names a file or a module"
+
+and export j =
+  let what =
+    match (field_opt "value" j, field_opt "cell" j, field_opt "class" j, field_opt "enum" j) with
+    | Some r, None, None, None -> Is_value (ref_ r)
+    | None, Some c, None, None -> Is_cell (string c)
+    | None, None, Some c, None -> Is_class (string c)
+    | None, None, None, Some ms ->
+        let member m =
+          match m with
+          | `List [ k; v ] -> (string k, match v with `String s -> Enum_str s | v -> Enum_num (number v))
+          | _ -> fail "an enum member is a name and a value"
+        in
+        Is_enum (list member ms)
+    | _ -> fail "an export is a value, a cell, a class, or an enum"
+  in
+  { ename = string (field "name" j); what }
 
 let program (j : json) : program = list decl (field "decls" j)
 let of_string s = program (Yojson.Safe.from_string s)

@@ -184,7 +184,13 @@ let () =
 (* The backend split: the core names a primitive, and the JavaScript backend
    implements it (JsPrims). *)
 let () =
-  let prim extra = read ({|{"decls":[{"d":"prim","name":"lib.p","params":[],"ret":{"t":"top"}|} ^ extra ^ "}]}") in
+  (* A primitive is printed only where code uses it. *)
+  let prim extra =
+    read
+      ({|{"decls":[{"d":"prim","name":"lib.p","params":[],"ret":{"t":"top"}|} ^ extra
+     ^ {|},{"d":"fun","name":"g","src":{"file":"a","line":1},"lam":{"v":"lam","params":[],"ret":{"t":"top"},"body":{"e":"val","v":{"v":"var","x":"lib.p"}}}}]}|}
+      )
+  in
   check "a core primitive runs from the backend's table" (contains (CoreJs.program (read program)) "(s) => s.toUpperCase()");
   check "a method runs on its receiver"
     (contains (CoreJs.program (prim {|,"host":{"k":"method","name":"padStart"}|})) {|(r, ...a) => r["padStart"](...a)|});
@@ -199,6 +205,82 @@ let () =
   check "a primitive the backend cannot run is not printed"
     (match CoreJs.program (prim "") with exception CoreJs.No_impl "lib.p" -> true | _ -> false);
   check "an unknown host form is malformed" (malformed {|{"decls":[{"d":"prim","name":"p","params":[],"ret":{"t":"top"},"host":{"k":"eval"}}]}|})
+
+(* Loops and join points stay in the function being printed (CoreJs, "loops
+   and join points"), so a long loop does not overflow the stack. *)
+let () =
+  let open Core in
+  let prog body = [ Fun { name = "f"; lam = { tparams = []; params = []; ret = Top; body; rest = false }; src = { file = "a"; line = 1 } } ] in
+  let fl = Base Ty.Number in
+  let lam params body = { tparams = []; params; ret = Top; body; rest = false } in
+  (* let rec loop = fun (i) -> match lt(i) with true -> loop(i) | _ -> undefined in loop(0) *)
+  let loop_body = Match (Var "i", [ (PType (Lit (Ty.LBool true)), App (Var "loop", [ Var "i" ])); (PWild, Val Undefined) ]) in
+  let loop = LetRec ([ ("loop", Arrow ([ fl ], Top), lam [ ("i", fl) ] loop_body) ], App (Var "loop", [ Num 0. ])) in
+  let js = CoreJs.program (prog loop) in
+  check "a loop called once in tail position is a while loop" (contains js "__Lv_loop: while (true) {");
+  check "a loop's call of itself continues it" (contains js "continue __Lv_loop;");
+  check "a loop is not a function" (not (contains js "v_loop("));
+  let js = CoreJs.program (prog (LetRec ([ ("loop", Arrow ([ fl ], Top), lam [ ("i", fl) ] loop_body) ], Val (Var "loop")))) in
+  check "a loop used as a value is a function whose body is a while loop"
+    (contains js "const v_loop = ((__a0v_loop) => {\n__Lv_loop: while (true) {");
+  let not_tail = App (Var "g", [ Var "loop" ]) in
+  let js =
+    CoreJs.program
+      (prog (LetRec ([ ("loop", Arrow ([ fl ], Top), lam [ ("i", fl) ] (Let ("x", App (Var "loop", [ Var "i" ]), not_tail))) ], App (Var "loop", [ Num 0. ]))))
+  in
+  check "a function calling itself other than last is a function" (contains js "v_loop(v_i)" && not (contains js "while"));
+  (* let j = fun (x) -> x in match p with true -> j(1) | _ -> j(2) *)
+  let join = Let ("j", Val (Lam (lam [ ("x", fl) ] (Val (Var "x")))), Match (Var "p", [ (PType (Lit (Ty.LBool true)), App (Var "j", [ Num 1. ])); (PWild, App (Var "j", [ Num 2. ])) ])) in
+  let js = CoreJs.program (prog join) in
+  check "a join point is a labeled block" (contains js "__Lv_j: {");
+  check "a join point's call breaks out of its block" (contains js "__a0v_j = 1;\nbreak __Lv_j;");
+  check "a join point's body follows its block" (contains js "}\nconst v_x = __a0v_j;\nreturn v_x;")
+
+(* Skipped functions' original code, and modules. *)
+let () =
+  let skipped original = {|{"d":"skipped","name":"s","reason":"r","src":{"file":"a.ts","line":1},"original":|} ^ original ^ "}" in
+  let js =
+    CoreJs.program
+      (read
+         ({|{"decls":[{"d":"global","name":"n","ty":{"t":"top"},"src":{"file":"a.ts","line":1}},|}
+         ^ skipped {|{"js":"(function s() { return __tshl_ref_0.contents + __tshl_ref_1(2); })","refs":[{"name":"n"},{"module":"pkg","path":["f"]}],"self":false}|}
+         ^ "]}"))
+  in
+  check "original code runs in place of a stub" (contains js "const v_s = (function s() {" && not (contains js "__skipped(\"s\")"));
+  check "original code reaches a cell through its core name" (contains js "v_n.contents");
+  check "original code calls a package member as tsc does, with no this" (contains js "(0, __pkg0[\"f\"])(2)");
+  check "a package original code uses is required" (contains js "const __pkg0 = require(\"pkg\");");
+  let js = CoreJs.program (read ({|{"decls":[|} ^ skipped {|{"js":"(function m() { return this.x; })","refs":[],"self":true}|} ^ "]}")) in
+  check "a method's original code gets its receiver as this" (contains js "(__this, ...__args) => ((function m() { return this.x; })).apply(__this, __args)");
+  (* Two modules: b exports a function, a cell, a class, and an enum; a
+     imports b. *)
+  let fn name file = Printf.sprintf {|{"d":"fun","name":"%s","src":{"file":"%s","line":1},"lam":{"v":"lam","params":[],"ret":{"t":"top"},"body":{"e":"val","v":{"v":"num","n":1}}}}|} name file in
+  let modules format =
+    read
+      (Printf.sprintf
+         {|{"decls":[%s,%s,%s,{"d":"global","name":"count","ty":{"t":"top"},"src":{"file":"b.ts","line":1}},
+           {"d":"module","file":"b.ts","root":"/p","out":"out/b.js","format":"%s","imports":[],
+            "exports":[{"name":"f","value":{"name":"f"}},{"name":"count","cell":"count"},{"name":"C","class":"C"},{"name":"E","enum":[["A",0],["B","b"]]}]},
+           {"d":"module","file":"a.ts","root":"/p","out":"out/a.js","format":"%s","imports":[{"file":"b.ts"}],"exports":[],"main":"main%%a"}]}|}
+         (fn "f" "b.ts") (fn "C%new" "b.ts")
+         {|{"d":"fun","name":"main%a","src":{"file":"a.ts","line":1},"lam":{"v":"lam","params":[],"ret":{"t":"top"},"body":{"e":"app","f":{"v":"var","x":"f"},"args":[]}}}|}
+         format format)
+  in
+  let files = CoreJs.modules (modules "cjs") in
+  let b = List.assoc "/p/out/b.js" files and a = List.assoc "/p/out/a.js" files in
+  check "each module is written where tsc would write it" (List.length files = 2);
+  check "a CommonJS module exports a function" (contains b {|Object.defineProperty(exports, "f", { enumerable: true, get: () => v_f });|});
+  check "a CommonJS module exports a cell's contents, live" (contains b {|get: () => v_count.contents|});
+  check "an exported class is a class outside the program" (contains b "class C {\n  constructor(...a) { return v_C$pnew(...a); }");
+  check "an exported class's instanceof tests its brand" (contains b "static [Symbol.hasInstance](v)");
+  check "an exported numeric enum maps back from values" (contains b {|"A": 0, "0": "A", "B": "b"|});
+  check "a module reaches another's names through its link object" (contains a {|const __m0 = require("./b.js").__tshl;|} && contains a "__m0.v_f()");
+  check "a module runs its main last" (contains a "v_main$pa();\n" && not (contains b "v_main"));
+  let files = CoreJs.modules (modules "esm") in
+  let b = List.assoc "/p/out/b.js" files and a = List.assoc "/p/out/a.js" files in
+  check "an ES module imports another's link object" (contains a {|import { __tshl as __m0 } from "./b.js";|});
+  check "an ES module exports a function by name" (contains b "export { v_f as f };");
+  check "an ES module exports a cell as a live binding" (contains b "export { __live_v_count as count };" && contains b "set contents(x) { __live_v_count = x; }")
 
 let () =
   Printf.printf "core: %d/%d passed\n" (!total - !failures) !total;

@@ -52,8 +52,9 @@ let show_value_atom = function
   | Undefined -> "undefined"
   | Lam _ -> "<fun>"
 
-let show_params ps =
-  String.concat ", " (List.map (fun (x, t) -> x ^ ": " ^ show_ty t) ps)
+let show_params ?(rest = false) ps =
+  let n = List.length ps in
+  String.concat ", " (List.mapi (fun i (x, t) -> (if rest && i = n - 1 then "..." else "") ^ x ^ ": " ^ show_ty t) ps)
 
 let rec show_pattern = function
   | PWild -> "_"
@@ -93,6 +94,11 @@ and show_rhs n = function
 and show_simple = function
   | Val v -> show_value_atom v
   | App (f, args) -> show_value_atom f ^ "(" ^ String.concat ", " (List.map show_value_atom args) ^ ")"
+  | AppSpread (f, args) ->
+      let n = List.length args in
+      show_value_atom f ^ "("
+      ^ String.concat ", " (List.mapi (fun i a -> (if i = n - 1 then "..." else "") ^ show_value_atom a) args)
+      ^ ")"
   | New (tok, inits) ->
       let init i =
         show_mode i.imode ^ Row.show_label i.ikey ^ ": " ^ show_ty i.ity ^ " = "
@@ -111,7 +117,7 @@ and show_simple = function
 and show_lam n l =
   let pad = String.make (2 * n) ' ' in
   let tparams = match l.tparams with [] -> "" | vs -> "[" ^ String.concat ", " (List.map show_tvar vs) ^ "] " in
-  pad ^ "fun " ^ tparams ^ "(" ^ show_params l.params ^ ") : " ^ show_ty l.ret ^ " ->\n" ^ show_expr (n + 1) l.body
+  pad ^ "fun " ^ tparams ^ "(" ^ show_params ~rest:l.rest l.params ^ ") : " ^ show_ty l.ret ^ " ->\n" ^ show_expr (n + 1) l.body
 
 let show_decl = function
   | Pred { name; params; ty } ->
@@ -125,9 +131,32 @@ let show_decl = function
       Printf.sprintf "-- %s:%d\nglobal %s : {mut contents: %s}" src.file src.line name (show_ty ty)
   | Fun { name; lam; src } ->
       Printf.sprintf "-- %s:%d\nlet rec %s =\n%s" src.file src.line name (show_lam 1 lam)
-  | Skipped { name; ty; reason; src } ->
-      Printf.sprintf "-- %s:%d\nskipped %s : %s  -- %s" src.file src.line name
+  | Skipped { name; ty; reason; src; original } ->
+      Printf.sprintf "-- %s:%d\nskipped %s : %s  -- %s%s" src.file src.line name
         (match ty with None -> "?" | Some t -> show_ty t)
         reason
+        (if original = None then "" else "; runs its original code")
+  | Module m ->
+      let import = function Of_file f -> f | Of_module m -> "\"" ^ m ^ "\"" in
+      let ref_ = function
+        | Core_name n -> n
+        | External { modul; path } -> String.concat "." (("\"" ^ modul ^ "\"") :: path)
+        | Token_of c -> "tok(" ^ c ^ ")"
+        | Brand_test c -> "is " ^ c
+      in
+      let export e =
+        e.ename ^ " = "
+        ^
+        match e.what with
+        | Is_value r -> ref_ r
+        | Is_cell c -> c ^ ".contents"
+        | Is_class c -> "class " ^ c
+        | Is_enum _ -> "enum"
+      in
+      Printf.sprintf "module %s -> %s (%s)%s%s%s" m.file m.out
+        (match m.format with Script -> "script" | Cjs -> "CommonJS" | Esm -> "ES module")
+        (match m.imports with [] -> "" | is -> "\n  imports " ^ String.concat ", " (List.map import is))
+        (match m.exports with [] -> "" | es -> "\n  exports " ^ String.concat ", " (List.map export es))
+        (match m.main with None -> "" | Some n -> "\n  runs " ^ n)
 
 let show_program (p : program) = String.concat "\n\n" (List.map show_decl p) ^ "\n"
