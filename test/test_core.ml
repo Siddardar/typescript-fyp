@@ -159,26 +159,27 @@ let () =
 (* The JavaScript printer (goal 2). Running programs is test/diff.sh's job;
    these pin the names and value forms it relies on. *)
 let () =
-  check "mangles core names into JavaScript names"
-    (CoreJs.mangle "main%file" = "v_main$pfile" && CoreJs.mangle "str.concat" = "v_str$dconcat"
-     && CoreJs.mangle "a$b" = "v_a$$b" && CoreJs.mangle "%t1" = "v_$pt1");
-  check "mangled names of different core names differ"
+  check "a name that is an identifier keeps it" (CoreJs.mangle "total" = "total" && CoreJs.mangle "a$b" = "a$b");
+  check "other names become readable identifiers"
+    (CoreJs.mangle "main%file" = "main_file" && CoreJs.mangle "str.concat" = "str_concat" && CoreJs.mangle "%t1" = "t1");
+  check "a reserved name is renamed" (CoreJs.mangle "class" = "class_" && CoreJs.mangle "this" = "self" && CoreJs.mangle "__x" = "$__x");
+  check "different core names get different identifiers"
     (CoreJs.mangle "a.b" <> CoreJs.mangle "a%b" && CoreJs.mangle "a$d" <> CoreJs.mangle "a.d");
   let js = CoreJs.program (read (fn {|{"e":"new","tok":"Box","fields":[{"key":{"name":"v"},"mode":"mut","ty":{"t":"top"},"v":{"v":"var","x":"p"}}]}|})) in
-  check "prints a tagged row with its tag" (contains js {|__row("Box", [["v", v_p]])|});
+  check "prints a tagged row with its tag" (contains js {|__row("Box", [["v", p]])|});
   let js = CoreJs.program (read (fn {|{"e":"new","tok":"Nil","fields":[]}|})) in
   check "prints a token's own row as the shared token value" (contains js {|__tok("Nil")|});
   let js = CoreJs.program (read (fn {|{"e":"raise","tracked":true,"v":{"v":"var","x":"p"}}|})) in
-  check "prints a tracked raise as a throw of __TE" (contains js "throw new __TE(v_p)");
+  check "prints a tracked raise as a throw of __TE" (contains js "throw new __TE(p)");
   let js = CoreJs.program (read (fn {|{"e":"cast","ty":{"t":"base","b":"Str"},"v":{"v":"var","x":"p"}}|})) in
-  check "prints a cast as its own test" (contains js {|if (!(typeof v_p === "string")) throw new CastError("cast to Str failed");|});
+  check "prints a cast as its own test" (contains js {|if (!(typeof p === "string")) throw new CastError("cast to Str failed");|});
   let js =
     CoreJs.program
       (read (fn {|{"e":"match","v":{"v":"var","x":"p"},"arms":[
         {"p":{"p":"type","ty":{"t":"token","tok":"Null"}},"body":{"e":"val","v":{"v":"num","n":0}}},
         {"p":{"p":"wild"},"body":{"e":"val","v":{"v":"num","n":1}}}]}|}))
   in
-  check "prints a pattern as its own test" (contains js "if (v_p === null) {");
+  check "prints a pattern as its own test" (contains js "if (p === null) {");
   check "prints no type interpreter" (not (contains js "__is"))
 
 (* The backend split: the core names a primitive, and the JavaScript backend
@@ -191,7 +192,7 @@ let () =
      ^ {|},{"d":"fun","name":"g","src":{"file":"a","line":1},"lam":{"v":"lam","params":[],"ret":{"t":"top"},"body":{"e":"val","v":{"v":"var","x":"lib.p"}}}}]}|}
       )
   in
-  check "a core primitive runs from the backend's table" (contains (CoreJs.program (read program)) "(s) => s.toUpperCase()");
+  check "a core primitive's call prints inline" (contains (CoreJs.program (read program)) "return t1.toUpperCase();");
   check "a method runs on its receiver"
     (contains (CoreJs.program (prim {|,"host":{"k":"method","name":"padStart"}|})) {|(r, ...a) => r["padStart"](...a)|});
   check "a property is read from its receiver"
@@ -206,6 +207,33 @@ let () =
     (match CoreJs.program (prim "") with exception CoreJs.No_impl "lib.p" -> true | _ -> false);
   check "an unknown host form is malformed" (malformed {|{"decls":[{"d":"prim","name":"p","params":[],"ret":{"t":"top"},"host":{"k":"eval"}}]}|})
 
+(* Readable output: a temporary used once is printed where it is used, when
+   that keeps the order of every effect; operators keep their precedence. *)
+let () =
+  let open Core in
+  let fl = Base Ty.Number in
+  let prim name n = Prim { name; tparams = []; params = List.init n (fun _ -> fl); rest = None; ret = fl; host = None } in
+  let fn body = [ prim "num.add" 2; prim "num.mul" 2; prim "num.sub" 2; Fun { name = "f"; lam = { tparams = []; params = [ ("a", fl); ("b", fl) ]; ret = fl; body; rest = false }; src = { file = "a"; line = 1 } } ] in
+  let app p args = App (Var p, args) in
+  (* (a + b) * a: the sum needs brackets. *)
+  let js = CoreJs.program (fn (Let ("%t1", app "num.add" [ Var "a"; Var "b" ], Let ("%t2", app "num.mul" [ Var "%t1"; Var "a" ], Val (Var "%t2"))))) in
+  check "a value used once is printed where it is used" (contains js "return (a + b) * a;");
+  (* a - (b - a): a right operand of equal precedence needs brackets. *)
+  let js = CoreJs.program (fn (Let ("%t1", app "num.sub" [ Var "b"; Var "a" ], app "num.sub" [ Var "a"; Var "%t1" ]))) in
+  check "a right operand keeps its brackets" (contains js "return a - (b - a);");
+  (* let t1 = g() in let t2 = h() in k(t2, t1): taking t2 then t1 in would
+     run h before g, so both are printed first. *)
+  let g x = app x [] in
+  let js = CoreJs.program (fn (Let ("%t1", g "g", Let ("%t2", g "h", app "k" [ Var "%t2"; Var "%t1" ])))) in
+  check "a value is not moved past another effect" (contains js "const t1 = g();\n  const t2 = h();\n  return k(t2, t1);");
+  let js = CoreJs.program (fn (Let ("%t1", g "g", Let ("%t2", g "h", app "k" [ Var "%t1"; Var "%t2" ])))) in
+  check "values taken in in their order are printed in place" (contains js "return k(g(), h());");
+  (* A source name keeps its variable. *)
+  let js = CoreJs.program (fn (Let ("x", g "g", app "k" [ Var "x" ]))) in
+  check "a name from the source keeps its variable" (contains js "const x = g();\n  return k(x);");
+  check "a top-level function is a declaration" (contains js "function f(a, b) {");
+  check "a number prints in its shortest form" (contains (CoreJs.program (fn (Val (Num 3.14)))) "return 3.14;")
+
 (* Loops and join points stay in the function being printed (CoreJs, "loops
    and join points"), so a long loop does not overflow the stack. *)
 let () =
@@ -217,24 +245,94 @@ let () =
   let loop_body = Match (Var "i", [ (PType (Lit (Ty.LBool true)), App (Var "loop", [ Var "i" ])); (PWild, Val Undefined) ]) in
   let loop = LetRec ([ ("loop", Arrow ([ fl ], Top), lam [ ("i", fl) ] loop_body) ], App (Var "loop", [ Num 0. ])) in
   let js = CoreJs.program (prog loop) in
-  check "a loop called once in tail position is a while loop" (contains js "__Lv_loop: while (true) {");
-  check "a loop's call of itself continues it" (contains js "continue __Lv_loop;");
-  check "a loop is not a function" (not (contains js "v_loop("));
+  check "a loop called once in tail position is a while loop" (contains js "let i = 0;\n  while (i === true) {");
+  check "a loop is not a function" (not (contains js "loop("));
+  (* The same, continuing from inside an if: the pass ends there anyway. *)
+  let inner = Match (Var "j", [ (PType (Lit (Ty.LBool true)), App (Var "loop", [ Var "i" ])); (PWild, Val Undefined) ]) in
+  let body = Match (Var "i", [ (PType (Lit (Ty.LBool true)), inner); (PWild, Val Undefined) ]) in
+  let js = CoreJs.program (prog (LetRec ([ ("loop", Arrow ([ fl ], Top), lam [ ("i", fl) ] body) ], App (Var "loop", [ Num 0. ])))) in
+  check "a loop's call of itself at the end of its body is not printed"
+    (contains js "while (i === true) {\n    if (!(j === true)) {\n      return undefined;\n    }\n  }");
+  (* let rec loop = fun (i) -> let k = fun () -> g() in match i with true -> loop(i) | _ -> k() in loop(0):
+     the call of loop is inside k's block, so it continues the loop. *)
+  let body = Let ("k", Val (Lam (lam [] (App (Var "g", [])))), Match (Var "i", [ (PType (Lit (Ty.LBool true)), App (Var "loop", [ Var "i" ])); (PWild, App (Var "k", [])) ])) in
+  let js = CoreJs.program (prog (LetRec ([ ("loop", Arrow ([ fl ], Top), lam [ ("i", fl) ] body) ], App (Var "loop", [ Num 0. ])))) in
+  check "a loop's call of itself inside a block continues it" (contains js "if (i === true) {\n      continue;\n    }\n    return g();");
   let js = CoreJs.program (prog (LetRec ([ ("loop", Arrow ([ fl ], Top), lam [ ("i", fl) ] loop_body) ], Val (Var "loop")))) in
   check "a loop used as a value is a function whose body is a while loop"
-    (contains js "const v_loop = ((__a0v_loop) => {\n__Lv_loop: while (true) {");
+    (contains js "const loop = (i) => {\n    while (i === true) {\n    }\n    return undefined;");
   let not_tail = App (Var "g", [ Var "loop" ]) in
   let js =
     CoreJs.program
       (prog (LetRec ([ ("loop", Arrow ([ fl ], Top), lam [ ("i", fl) ] (Let ("x", App (Var "loop", [ Var "i" ]), not_tail))) ], App (Var "loop", [ Num 0. ]))))
   in
-  check "a function calling itself other than last is a function" (contains js "v_loop(v_i)" && not (contains js "while"));
+  check "a function calling itself other than last is a function" (contains js "loop(i)" && not (contains js "while"));
   (* let j = fun (x) -> x in match p with true -> j(1) | _ -> j(2) *)
   let join = Let ("j", Val (Lam (lam [ ("x", fl) ] (Val (Var "x")))), Match (Var "p", [ (PType (Lit (Ty.LBool true)), App (Var "j", [ Num 1. ])); (PWild, App (Var "j", [ Num 2. ])) ])) in
   let js = CoreJs.program (prog join) in
-  check "a join point is a labeled block" (contains js "__Lv_j: {");
-  check "a join point's call breaks out of its block" (contains js "__a0v_j = 1;\nbreak __Lv_j;");
-  check "a join point's body follows its block" (contains js "}\nconst v_x = __a0v_j;\nreturn v_x;")
+  check "a join point's call sets its parameter, and its body follows"
+    (contains js "  let x;\n  if (p === true) {\n    x = 1;\n  } else {\n    x = 2;\n  }\n  return x;");
+  (* let j = fun (x) -> x in let k = fun () -> j(3) in match p with true -> j(1) | _ -> k():
+     the call j(1) is inside k's block, so it breaks out of j's. *)
+  let join =
+    Let ("j", Val (Lam (lam [ ("x", fl) ] (Val (Var "x")))),
+      Let ("k", Val (Lam (lam [] (App (Var "j", [ Num 3. ])))), Match (Var "p", [ (PType (Lit (Ty.LBool true)), App (Var "j", [ Num 1. ])); (PWild, App (Var "k", [])) ])))
+  in
+  let js = CoreJs.program (prog join) in
+  check "a join point's call from inside another block breaks out of its block"
+    (contains js "  let x;\n  j: {\n    if (p === true) {\n      x = 1;\n      break j;\n    }\n    x = 3;\n  }\n  return x;");
+  (* let s = 0 in let i = 0 in let after = fun (s1, i1) -> s1 in
+     let rec loop = fun (s2, i2) ->
+       match lt(i2, n) with
+       | true -> let s3 = add(s2, i2) in let i3 = add(i2, 1) in loop(s3, i3)
+       | _ -> after(s2, i2)
+     in loop(s, i) *)
+  let prim name = Prim { name; tparams = []; params = [ fl; fl ]; rest = None; ret = fl; host = None } in
+  let fn params body = [ prim "num.add"; prim "num.lt"; Fun { name = "f"; lam = lam (List.map (fun x -> (x, fl)) params) body; src = { file = "a"; line = 1 } } ] in
+  let app p args = App (Var p, args) in
+  let if_ c a b = Let ("%c", c, Match (Var "%c", [ (PType (Lit (Ty.LBool true)), a); (PWild, b) ])) in
+  let sum =
+    Let ("s", Val (Num 0.), Let ("i", Val (Num 0.),
+      Let ("after", Val (Lam (lam [ ("s%1", fl); ("i%1", fl) ] (Val (Var "s%1")))),
+        LetRec ([ ("loop", Arrow ([ fl; fl ], Top), lam [ ("s%2", fl); ("i%2", fl) ]
+          (if_ (app "num.lt" [ Var "i%2"; Var "n" ])
+             (Let ("s%3", app "num.add" [ Var "s%2"; Var "i%2" ], Let ("i%3", app "num.add" [ Var "i%2"; Num 1. ], app "loop" [ Var "s%3"; Var "i%3" ])))
+             (app "after" [ Var "s%2"; Var "i%2" ]))) ],
+          app "loop" [ Var "s"; Var "i" ]))))
+  in
+  let js = CoreJs.program (fn [ "n" ] sum) in
+  check "a variable a loop changes is one variable, assigned in place"
+    (contains js "  let s = 0;\n  let i = 0;\n  while (i < n) {\n    s = s + i;\n    i = i + 1;\n  }\n  return s;");
+  (* let rec loop = fun (a2, b2) -> match lt(a2, n) with true -> loop(b2, a2) | _ -> a2 in loop(a, b):
+     the second assignment reads the variable the first sets. *)
+  let swap =
+    LetRec ([ ("loop", Arrow ([ fl; fl ], Top), lam [ ("a%2", fl); ("b%2", fl) ]
+      (if_ (app "num.lt" [ Var "a%2"; Var "n" ]) (app "loop" [ Var "b%2"; Var "a%2" ]) (Val (Var "a%2")))) ],
+      app "loop" [ Var "a"; Var "b" ])
+  in
+  let js = CoreJs.program (fn [ "a"; "b"; "n" ] swap) in
+  check "a jump whose arguments read the variables it sets computes them first"
+    (contains js "while (a < n) {\n    const __v1 = b;\n    const __v2 = a;\n    a = __v1;\n    b = __v2;\n  }");
+  (* A function made in the loop reads its parameter: each pass binds it afresh. *)
+  let closure =
+    LetRec ([ ("loop", Arrow ([ fl ], Top), lam [ ("i%2", fl) ]
+      (Let ("g", Val (Lam (lam [] (Val (Var "i%2")))),
+        if_ (app "num.lt" [ Var "i%2"; Var "n" ]) (Let ("_", app "k" [ Var "g" ], app "loop" [ Var "i%2" ])) (Val Undefined)))) ],
+      app "loop" [ Num 0. ])
+  in
+  let js = CoreJs.program (fn [ "n" ] closure) in
+  check "a loop variable a function reads is a constant for each pass" (contains js "const i_2 = __loop_0;")
+
+(* The runtime: a file gets the pieces its code names, and those they use. *)
+let () =
+  let open Core in
+  let fn body = [ Fun { name = "f"; lam = { tparams = []; params = []; ret = Top; body; rest = false }; src = { file = "a"; line = 1 } } ] in
+  let js = CoreJs.program (fn (Val (Num 1.))) in
+  check "code that needs no runtime gets none" (not (contains js "__rt") && not (contains js "CastError"));
+  let js = CoreJs.program (fn (New (Row.Tok "Box", []))) in
+  check "a runtime piece brings the pieces it uses"
+    (contains js "const __TAG = " && contains js "const __row = __rt.__row ??= " && contains js "const __tok = __rt.__tok ??= "
+    && not (contains js "__keys"))
 
 (* Skipped functions' original code, and modules. *)
 let () =
@@ -246,8 +344,8 @@ let () =
          ^ skipped {|{"js":"(function s() { return __tshl_ref_0.contents + __tshl_ref_1(2); })","refs":[{"name":"n"},{"module":"pkg","path":["f"]}],"self":false}|}
          ^ "]}"))
   in
-  check "original code runs in place of a stub" (contains js "const v_s = (function s() {" && not (contains js "__skipped(\"s\")"));
-  check "original code reaches a cell through its core name" (contains js "v_n.contents");
+  check "original code runs in place of a stub" (contains js "const s = (function s() {" && not (contains js "__skipped(\"s\")"));
+  check "original code reaches a cell through its core name" (contains js "n.contents + ");
   check "original code calls a package member as tsc does, with no this" (contains js "(0, __pkg0[\"f\"])(2)");
   check "a package original code uses is required" (contains js "const __pkg0 = require(\"pkg\");");
   let js = CoreJs.program (read ({|{"decls":[|} ^ skipped {|{"js":"(function m() { return this.x; })","refs":[],"self":true}|} ^ "]}")) in
@@ -269,18 +367,18 @@ let () =
   let files = CoreJs.modules (modules "cjs") in
   let b = List.assoc "/p/out/b.js" files and a = List.assoc "/p/out/a.js" files in
   check "each module is written where tsc would write it" (List.length files = 2);
-  check "a CommonJS module exports a function" (contains b {|Object.defineProperty(exports, "f", { enumerable: true, get: () => v_f });|});
-  check "a CommonJS module exports a cell's contents, live" (contains b {|get: () => v_count.contents|});
-  check "an exported class is a class outside the program" (contains b "class C {\n  constructor(...a) { return v_C$pnew(...a); }");
+  check "a CommonJS module exports a function" (contains b {|Object.defineProperty(exports, "f", { enumerable: true, get: () => f });|});
+  check "a CommonJS module exports a cell's contents, live" (contains b {|get: () => count.contents|});
+  check "an exported class is a class outside the program" (contains b "class C {\n  constructor(...a) { return C_new(...a); }");
   check "an exported class's instanceof tests its brand" (contains b "static [Symbol.hasInstance](v)");
   check "an exported numeric enum maps back from values" (contains b {|"A": 0, "0": "A", "B": "b"|});
-  check "a module reaches another's names through its link object" (contains a {|const __m0 = require("./b.js").__tshl;|} && contains a "__m0.v_f()");
-  check "a module runs its main last" (contains a "v_main$pa();\n" && not (contains b "v_main"));
+  check "a module reaches another's names through its link object" (contains a {|const __m0 = require("./b.js").__tshl;|} && contains a "__m0.f()");
+  check "a module runs its main last" (contains a "main_a();\n" && not (contains b "main_"));
   let files = CoreJs.modules (modules "esm") in
   let b = List.assoc "/p/out/b.js" files and a = List.assoc "/p/out/a.js" files in
   check "an ES module imports another's link object" (contains a {|import { __tshl as __m0 } from "./b.js";|});
-  check "an ES module exports a function by name" (contains b "export { v_f as f };");
-  check "an ES module exports a cell as a live binding" (contains b "export { __live_v_count as count };" && contains b "set contents(x) { __live_v_count = x; }")
+  check "an ES module exports a function by name" (contains b "export { f };");
+  check "an ES module exports a cell as a live binding" (contains b "export { __live_count as count };" && contains b "set contents(x) { __live_count = x; }")
 
 let () =
   Printf.printf "core: %d/%d passed\n" (!total - !failures) !total;
