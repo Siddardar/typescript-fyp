@@ -83,6 +83,13 @@ let check (p : program) : string list =
         if not (well_keyed (List.map (fun i -> i.ikey) inits)) then
           err "%s: a row has two fields answering the same key" where;
         List.iter (fun i -> ty where tvs i.ity; value where tvs scope i.ivalue) inits
+    | NewWith (c, tys, args, inits) ->
+        if not (S.mem c scope) then err "%s: %s is not defined" where c;
+        if not (well_keyed (List.map (fun i -> i.ikey) inits)) then
+          err "%s: a row has two fields answering the same key" where;
+        List.iter (ty where tvs) tys;
+        List.iter (value where tvs scope) args;
+        List.iter (fun i -> ty where tvs i.ity; value where tvs scope i.ivalue) inits
     | Read (v, _) -> value where tvs scope v
     | Write (v, _, w) -> value where tvs scope v; value where tvs scope w
     | Match (v, arms) ->
@@ -111,6 +118,6 @@ let check (p : program) : string list =
       | Global { name; ty = t; _ } -> ty name S.empty t
       | Fun { name; lam = l; _ } -> lam name S.empty globals l
       | Skipped { name; ty = t; _ } -> Option.iter (ty name S.empty) t
-      | Module _ -> ())
+      | Class _ | Module _ -> ())
     p;
   List.rev !errors

@@ -140,6 +140,11 @@ and expr j =
         { ikey = key (field "key" i); imode = mode (field "mode" i); ity = ty (field "ty" i); ivalue = value (field "v" i) }
       in
       New (token (field "tok" j), list init (field "fields" j))
+  | "newWith" ->
+      let init i =
+        { ikey = key (field "key" i); imode = mode (field "mode" i); ity = ty (field "ty" i); ivalue = value (field "v" i) }
+      in
+      NewWith (string (field "prim" j), list_opt ty (field_opt "targs" j), list value (field "args" j), list init (field "fields" j))
   | "read" -> Read (value (field "v" j), key (field "key" j))
   | "write" -> Write (value (field "v" j), key (field "key" j), value (field "rhs" j))
   | "match" ->
@@ -202,6 +207,26 @@ let rec decl j =
           reason = string (field "reason" j);
           src = src (field "src" j);
           original = Option.map original (field_opt "original" j);
+        }
+  | "class" ->
+      let parent =
+        Option.map
+          (fun p ->
+            match (field_opt "class" p, field_opt "library" p) with
+            | Some c, None -> Program_class (string c)
+            | None, Some c -> Library_class (string c)
+            | _ -> fail "a parent is a class or a library class")
+          (field_opt "parent" j)
+      in
+      Class
+        {
+          cname = string (field "name" j);
+          parent;
+          hidden = list_opt string (field_opt "hidden" j);
+          getters = list_opt string (field_opt "getters" j);
+          setters = list_opt string (field_opt "setters" j);
+          csrc = src (field "src" j);
+          coriginal = Option.map original (field_opt "original" j);
         }
   | "module" ->
       let format =

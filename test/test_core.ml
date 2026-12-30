@@ -334,6 +334,54 @@ let () =
     (contains js "const __TAG = " && contains js "const __row = __rt.__row ??= " && contains js "const __tok = __rt.__tok ??= "
     && not (contains js "__keys"))
 
+(* Classes: an instance has its class's prototype, with its brands and
+   method slots hidden from enumeration. *)
+let () =
+  let cls = {|{"d":"class","name":"P","parent":{"class":"Q"},"hidden":["m"],"src":{"file":"a.ts","line":1}},{"d":"class","name":"Q","src":{"file":"a.ts","line":1}}|} in
+  let init k mode ty v = Printf.sprintf {|{"key":{"name":"%s"},"mode":"%s","ty":%s,"v":%s}|} k mode ty v in
+  let tok c = Printf.sprintf {|{"t":"token","tok":"%s"}|} c in
+  let row =
+    Printf.sprintf {|{"e":"let","x":"bp","rhs":{"e":"new","tok":"P","fields":[]},"body":{"e":"let","x":"bq","rhs":{"e":"new","tok":"Q","fields":[]},"body":{"e":"new","tok":"","fields":[%s,%s,%s,%s]}}}|}
+      (init "is%P" "imm" (tok "P") {|{"v":"var","x":"bp"}|})
+      (init "is%Q" "imm" (tok "Q") {|{"v":"var","x":"bq"}|})
+      (init "x" "mut" {|{"t":"base","b":"Float"}|} {|{"v":"num","n":1}|})
+      (init "m" "imm" {|{"t":"top"}|} {|{"v":"num","n":2}|})
+  in
+  let js =
+    CoreJs.program
+      (read (Printf.sprintf {|{"decls":[%s,{"d":"fun","name":"mk","src":{"file":"a.ts","line":1},"lam":{"v":"lam","params":[],"ret":{"t":"top"},"body":%s}}]}|} cls row))
+  in
+  check "a class prints as a class" (contains js "class P extends Q {}");
+  check "a row with a class's brand is an instance of the class below the others"
+    (contains js {|__inst(P, { x: 1 }, { "is%P": bp, "is%Q": bq, m: 2 })|})
+
+(* A class extending a library class: its instances are the library
+   constructor's objects, with the class's prototype. A getter's or setter's
+   slot call prints as the property. *)
+let () =
+  let decls =
+    {|{"d":"prim","name":"Map.new","params":[{"t":"top"}],"ret":{"t":"top"},"host":{"k":"new","name":"Map"}},
+      {"d":"class","name":"Counter","parent":{"library":"Map"},"hidden":["bump"],"getters":["n"],"setters":["n"],"src":{"file":"a.ts","line":1}}|}
+  in
+  let fn name body = Printf.sprintf {|{"d":"fun","name":"%s","src":{"file":"a.ts","line":1},"lam":{"v":"lam","params":[{"x":"o","ty":{"t":"top"}}],"ret":{"t":"top"},"body":%s}}|} name body in
+  let mk =
+    {|{"e":"let","x":"t","rhs":{"e":"new","tok":"Counter","fields":[]},"body":{"e":"newWith","prim":"Map.new","args":[{"v":"str","s":"x"}],"fields":[
+       {"key":{"name":"is%Counter"},"mode":"imm","ty":{"t":"token","tok":"Counter"},"v":{"v":"var","x":"t"}},
+       {"key":{"name":"hits"},"mode":"mut","ty":{"t":"top"},"v":{"v":"num","n":0}}]}}|}
+  in
+  let get = {|{"e":"let","x":"%g","rhs":{"e":"read","v":{"v":"var","x":"o"},"key":{"name":"get%n"}},"body":{"e":"app","f":{"v":"var","x":"%g"},"args":[]}}|} in
+  let set =
+    {|{"e":"let","x":"%s","rhs":{"e":"read","v":{"v":"var","x":"o"},"key":{"name":"set%n"}},"body":{"e":"let","x":"_","rhs":{"e":"app","f":{"v":"var","x":"%s"},"args":[{"v":"num","n":3}]},"body":{"e":"val","v":{"v":"undefined"}}}}|}
+  in
+  let js = CoreJs.program (read (Printf.sprintf {|{"decls":[%s,%s,%s,%s]}|} decls (fn "mk" mk) (fn "get" get) (fn "set" set))) in
+  check "a class extending a library class extends it" (contains js "class Counter extends Map {");
+  check "its instance is the library constructor's object, with the class's prototype"
+    (contains js {|__extend(Reflect.construct(Map, ["x"], Counter), { hits: 0 }, { "is%Counter": t })|});
+  check "a class's getter and setter reach the instance's slots"
+    (contains js {|get n() { return this["get%n"](); }|} && contains js {|set n(v) { this["set%n"](v); }|});
+  check "a getter's slot call prints as the property" (contains js "return o.n;");
+  check "a setter's slot call prints as an assignment" (contains js "o.n = 3;")
+
 (* Skipped functions' original code, and modules. *)
 let () =
   let skipped original = {|{"d":"skipped","name":"s","reason":"r","src":{"file":"a.ts","line":1},"original":|} ^ original ^ "}" in
@@ -360,7 +408,7 @@ let () =
            {"d":"module","file":"b.ts","root":"/p","out":"out/b.js","format":"%s","imports":[],
             "exports":[{"name":"f","value":{"name":"f"}},{"name":"count","cell":"count"},{"name":"C","class":"C"},{"name":"E","enum":[["A",0],["B","b"]]}]},
            {"d":"module","file":"a.ts","root":"/p","out":"out/a.js","format":"%s","imports":[{"file":"b.ts"}],"exports":[],"main":"main%%a"}]}|}
-         (fn "f" "b.ts") (fn "C%new" "b.ts")
+         (fn "f" "b.ts") (fn "C%new" "b.ts" ^ {|,{"d":"class","name":"C","src":{"file":"b.ts","line":1}}|})
          {|{"d":"fun","name":"main%a","src":{"file":"a.ts","line":1},"lam":{"v":"lam","params":[],"ret":{"t":"top"},"body":{"e":"app","f":{"v":"var","x":"f"},"args":[]}}}|}
          format format)
   in
@@ -369,8 +417,9 @@ let () =
   check "each module is written where tsc would write it" (List.length files = 2);
   check "a CommonJS module exports a function" (contains b {|Object.defineProperty(exports, "f", { enumerable: true, get: () => f });|});
   check "a CommonJS module exports a cell's contents, live" (contains b {|get: () => count.contents|});
-  check "an exported class is a class outside the program" (contains b "class C {\n  constructor(...a) { return C_new(...a); }");
-  check "an exported class's instanceof tests its brand" (contains b "static [Symbol.hasInstance](v)");
+  check "an exported class builds its instances with its new function" (contains b "class C {\n  constructor(...a) {\n    const o = C_new(...a);");
+  check "an instance outside code builds has new.target's prototype" (contains b "Object.setPrototypeOf(o, new.target.prototype);");
+  check "a CommonJS module exports the class itself" (contains b {|get: () => C });|});
   check "an exported numeric enum maps back from values" (contains b {|"A": 0, "0": "A", "B": "b"|});
   check "a module reaches another's names through its link object" (contains a {|const __m0 = require("./b.js").__tshl;|} && contains a "__m0.f()");
   check "a module runs its main last" (contains a "main_a();\n" && not (contains b "main_"));

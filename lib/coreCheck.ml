@@ -13,6 +13,13 @@
      Raise-TE: synthesizes TE & {0: A}_c.
    - Row (New): t & {k1: s1, ..., kn: sn}_c, each value checked against its
      declared s_i.
+   - Row on a new library object (NewWith): the constructor primitive c is
+     applied as App does, giving B, and the result is B & {k1: s1, ..., kn:
+     sn}, open, as B's rows have members of their own. Adding fields is
+     sound because the object is new: c is a library constructor, so no
+     other value holds the object, and no type of it can be falsified by
+     what is added. No k_i may be a key B's rows already say something
+     about.
    - Read: the row is below {ro k: R}, and the read synthesizes R. Write: the
      row is below {mut k: W}, and the value checks against W.
    - Cast: the target is a discriminant type, and the cast synthesizes A & D.
@@ -42,7 +49,15 @@ module Env = Map.Make (String)
 (* [untyped]: functions skipped without even a signature. *)
 (* [binders] records the type each let and leto binder gets, by the function
    it is in and its name, for the instrumented printer (CoreJs). *)
-type ctx = { sub : CoreSub.ctx; untyped : string list; binders : (string * string, ty) Hashtbl.t; mutable fn : string }
+(* [constructors]: the primitives that build a new object with a library
+   class's constructor, which NewWith may extend. *)
+type ctx = {
+  sub : CoreSub.ctx;
+  untyped : string list;
+  binders : (string * string, ty) Hashtbl.t;
+  mutable fn : string;
+  constructors : string list;
+}
 
 let record ctx x t = if x <> "_" then Hashtbl.add ctx.binders (ctx.fn, x) t
 
@@ -223,6 +238,23 @@ let rec value ctx env v : binding =
   | Lam l -> { ty = lam ctx env l; rest = None }
 
 and value_ty ctx env v = (value ctx env v).ty
+
+(* App: f's type is below (P1, ..., Pn) -> R, each argument checks against
+   its P_i, a missing trailing one admits undefined, and the result is R. *)
+and apply ctx env what (fb : binding) args =
+  let ps, r = match as_arrow ctx fb.ty with Some x -> x | None -> fail "%s is applied but has type %s" what (show fb.ty) in
+  let n = List.length ps in
+  List.iteri
+    (fun i a ->
+      match List.nth_opt ps i with
+      | Some p -> check_value ctx env (Printf.sprintf "argument %d" (i + 1)) a p
+      | None -> (
+          match fb.rest with
+          | Some rt -> check_value ctx env (Printf.sprintf "argument %d" (i + 1)) a rt
+          | None -> fail "%d arguments given to a function of %d parameters" (List.length args) n))
+    args;
+  List.iteri (fun i p -> if i >= List.length args then expect ctx (Printf.sprintf "missing argument %d" (i + 1)) undefined_ty p) ps;
+  r
 and check_value ctx env what v t = expect ctx what (value_ty ctx env v) t
 
 (* Lam: the body checks against the declared result, with the parameters
@@ -237,23 +269,24 @@ and expr ctx env e : binding =
   let ty t = { ty = t; rest = None } in
   match e with
   | Val v -> value ctx env v
-  | App (f, args) | AppSpread (f, args) ->
-      let fb = value ctx env f in
-      let ps, r =
-        match as_arrow ctx fb.ty with Some x -> x | None -> fail "%s is applied but has type %s" (CorePrint.show_value_atom f) (show fb.ty)
-      in
-      let n = List.length ps in
-      List.iteri
-        (fun i a ->
-          match List.nth_opt ps i with
-          | Some p -> check_value ctx env (Printf.sprintf "argument %d" (i + 1)) a p
-          | None -> (
-              match fb.rest with
-              | Some rt -> check_value ctx env (Printf.sprintf "argument %d" (i + 1)) a rt
-              | None -> fail "%d arguments given to a function of %d parameters" (List.length args) n))
-        args;
-      List.iteri (fun i p -> if i >= List.length args then expect ctx (Printf.sprintf "missing argument %d" (i + 1)) undefined_ty p) ps;
-      ty r
+  | App (f, args) | AppSpread (f, args) -> ty (apply ctx env (CorePrint.show_value_atom f) (value ctx env f) args)
+  | NewWith (c, tys, args, inits) ->
+      if not (List.mem c ctx.constructors) then fail "%s is not a library constructor, so a row cannot be built on what it returns" c;
+      let fb = if tys = [] then value ctx env (Var c) else expr ctx env (TApp (Var c, tys)) in
+      let base = apply ctx env c fb args in
+      List.iter (fun i -> check_value ctx env ("field " ^ label i.ikey) i.ivalue i.ity) inits;
+      List.iter (fun i -> if is_brand i.ikey && i.imode <> Imm then fail "brand %s built %s" (label i.ikey) "not immutable") inits;
+      List.iter
+        (fun i ->
+          if List.exists (List.exists (fun (f : field) -> Row.answers f.key i.ikey)) (row_disjuncts ctx base) then
+            fail "field %s is added to a %s, which already has it" (label i.ikey) (show base))
+        inits;
+      let fields = List.map (fun i -> { key = i.ikey; mode = i.imode; ty = i.ity }) inits in
+      let t = And (base, Row { kind = Row.Open; fields }) in
+      List.iter
+        (fun c -> if branded_class ctx c then expect ctx ("a row with the brand of " ^ c) t (Pred (c, [])))
+        (brands fields);
+      ty t
   | Let (x, e1, e2) ->
       let b1 = expr ctx env e1 in
       let escapes = And (b1.ty, te) in
@@ -336,7 +369,7 @@ and expr ctx env e : binding =
    d: d is a discriminant type, and the test reads no field it may not
    (Rule 5.1). For test_runtime.ml, which checks the printed tests. *)
 let test_allowed (p : program) a d =
-  let ctx = { sub = CoreSub.make p; untyped = []; binders = Hashtbl.create 1; fn = "" } in
+  let ctx = { sub = CoreSub.make p; untyped = []; binders = Hashtbl.create 1; fn = ""; constructors = [] } in
   discriminant ctx [] d && match decided ctx [] a d with () -> true | exception Type_error _ -> false
 
 type result = { name : string; src : src option; error : string option }
@@ -355,7 +388,7 @@ let globals (p : program) =
           let arrow = Arrow (List.map snd l.params, l.ret) in
           Env.add name { ty = (if l.tparams = [] then arrow else Forall (l.tparams, arrow)); rest = None } env
       | Skipped { name; ty = Some t; _ } -> Env.add name { ty = t; rest = None } env
-      | Skipped { ty = None; _ } | Pred _ | Module _ -> env)
+      | Skipped { ty = None; _ } | Pred _ | Class _ | Module _ -> env)
     Env.empty p
 
 (* Checks each function of a program, and reports each one's first error, and
@@ -364,7 +397,8 @@ let globals (p : program) =
    type for each, and the printer checks none of them. *)
 let program_types (p : program) : result list * (string * string, ty) Hashtbl.t =
   let untyped = List.filter_map (function Skipped { name; ty = None; _ } -> Some name | _ -> None) p in
-  let ctx = { sub = CoreSub.make p; untyped; binders = Hashtbl.create 256; fn = "" } in
+  let constructors = List.filter_map (function Prim { name; host = Some (Construct _); _ } -> Some name | _ -> None) p in
+  let ctx = { sub = CoreSub.make p; untyped; binders = Hashtbl.create 256; fn = ""; constructors } in
   let env = globals p in
   let results = List.filter_map
     (function

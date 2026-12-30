@@ -24,9 +24,9 @@ import * as ts from "typescript";
 import * as C from "./core";
 import { Fresh, Globals, stem } from "./names";
 import { ARRAY_METHODS, GLOBAL_FUNCTIONS, NUMBER_METHODS, NUMBER_OPS, PRIMS, PrimSig, STRING_COMPARISONS, STRING_METHODS } from "./prims";
-import { NoOriginal, originalConstructor, originalFunction, originalMain, originalMethod } from "./original";
+import { NoOriginal, originalClass, originalClassNew, originalConstructor, originalFunction, originalMain, originalMethod, originalStatic, setDecoratorOptions } from "./original";
 import { NarrowEntry, Report } from "./report";
-import { brand, classMembers, dictInfo, isLibSymbol as fromLibrary, isLibraryClass, members, Types, Unsupported, isReadonly, isClassReadonly } from "./types";
+import { brand, classMembers, dictInfo, propertyOf, isLibSymbol as fromLibrary, isLibraryClass, members, Types, Unsupported, isReadonly, isClassReadonly } from "./types";
 
 // --- environments --------------------------------------------------------------
 
@@ -133,10 +133,15 @@ type Target =
   | { k: "element"; node: ts.ElementAccessExpression; arr: R; index: R; arrTs: ts.Type; elem: ts.Type }
   | { k: "slot"; node: ts.ElementAccessExpression; obj: R; pos: number; objTs: ts.Type }
   | { k: "dict"; node: ts.Expression; obj: R; key: C.Value; objTs: ts.Type; elem: ts.Type }
-  | { k: "keyed"; node: ts.ElementAccessExpression; obj: R; key: R; keys: string[] };
+  | { k: "keyed"; node: ts.ElementAccessExpression; obj: R; key: R; keys: string[] }
+  | { k: "accessor"; node: ts.PropertyAccessExpression; obj?: R; acc: Accessor; set?: C.Value };
+
+// A getter or setter of a class in the program, reached by o.x or C.x: its
+// property, and for a static one, the class's core name.
+interface Accessor { sym: ts.Symbol; cls?: string }
 
 type FunctionNode = ts.FunctionDeclaration | ts.FunctionExpression | ts.ArrowFunction | ts.MethodDeclaration
-  | ts.ConstructorDeclaration;
+  | ts.ConstructorDeclaration | ts.GetAccessorDeclaration | ts.SetAccessorDeclaration;
 
 // A method's receiver: the instance type, and the class's type parameters,
 // which the method's function takes before its own.
@@ -150,7 +155,20 @@ export interface Ctx {
   // For each translated function, how to get its original code, should it
   // be skipped later (skipDependents).
   originals: Map<string, () => C.Original>;
+  // Classes skipped whole, which run as their original code, and why.
+  wholeSkipped: Map<ts.Symbol, string>;
+  // Classes declared inside a function that are translated as if declared
+  // at the top level, as they use nothing of the function's.
+  hoisted: Set<ts.ClassDeclaration>;
+  // For each class whose root ancestor is a library class: the library
+  // constructor that builds its instances. Cls%fields passes on the
+  // arguments, as super%i.
+  libraryCtors: Map<string, LibCtor>;
 }
+
+// A library constructor primitive, its type arguments, and its arguments
+// with their types.
+interface LibCtor { prim: string; targs: C.Ty[]; args: C.Value[]; params: C.Ty[] }
 
 // How the program is written out: where tsc would write each file, and in
 // which module format.
@@ -188,8 +206,11 @@ export function translateProgram(program: ts.Program, report: Report, emit: Emit
     for (const s of file.statements)
       if (ts.isFunctionDeclaration(s) && s.body) globals.declare(s, s.name?.text ?? `default%${stem(file.fileName)}`, file.fileName);
 
-  const globalVars = findGlobals(files, checker, globals);
-  const ctx: Ctx = { checker, globals, types, report, prims: new Map(), globalVars, defaults: new Map(), originals: new Map() };
+  setDecoratorOptions(program.getCompilerOptions());
+  const wholeSkipped = findWholeSkipped(files, checker, types);
+  const globalVars = findGlobals(files, checker, globals, wholeSkipped);
+  const hoisted = findHoisted(files, checker, types);
+  const ctx: Ctx = { checker, globals, types, report, prims: new Map(), globalVars, defaults: new Map(), originals: new Map(), wholeSkipped, hoisted, libraryCtors: new Map() };
 
   const cells: C.Decl[] = [];
   for (const [sym, name] of globalVars) {
@@ -232,13 +253,16 @@ export function translateProgram(program: ts.Program, report: Report, emit: Emit
       continue;
     }
     const top: ts.Statement[] = [];
+    for (const c of hoisted) if (c.getSourceFile() === file) funs.push(...translateClass(ctx, c));
     for (const s of file.statements) {
       if (ts.isFunctionDeclaration(s)) {
         funs.push(translateFunction(ctx, s));
       } else if (ts.isClassDeclaration(s)) {
         funs.push(...translateClass(ctx, s));
-        // Its static fields are initialized when the declaration runs.
-        if (s.members.some((m) => isStatic(m) && (ts.isPropertyDeclaration(m) || ts.isClassStaticBlockDeclaration(m)))) top.push(s);
+        // Its static fields are initialized when the declaration runs. A
+        // class skipped whole initializes its own.
+        const sym = s.name && checker.getSymbolAtLocation(s.name);
+        if (!(sym && wholeSkipped.has(sym)) && s.members.some((m) => isStatic(m) && (ts.isPropertyDeclaration(m) || ts.isClassStaticBlockDeclaration(m)))) top.push(s);
       } else if (ts.isTypeAliasDeclaration(s) || ts.isInterfaceDeclaration(s) || ts.isImportDeclaration(s)
         || ts.isExportDeclaration(s) || ts.isEmptyStatement(s) || ts.isEnumDeclaration(s)) {
         // Types are translated where they are used, enum members are their
@@ -433,6 +457,7 @@ function usedNames(l: C.Lam): Set<string> {
       case "let": case "leto": bound.add(e.x); expr(e.rhs); expr(e.body); return;
       case "letrec": e.binds.forEach((b) => { bound.add(b.x); lam(b.lam); }); expr(e.body); return;
       case "new": e.fields.forEach((f) => val(f.v)); return;
+      case "newWith": used.add(e.prim); e.args.forEach(val); e.fields.forEach((f) => val(f.v)); return;
       case "read": case "cast": case "tapp": case "raise": return val(e.v);
       case "write": val(e.v); val(e.rhs); return;
       case "match": val(e.v); e.arms.forEach((a) => { pat(a.p); expr(a.body); }); return;
@@ -444,7 +469,7 @@ function usedNames(l: C.Lam): Set<string> {
 
 // The top-level variables some function reads or writes. Those become global
 // cells; the rest stay locals of the file's main function.
-function findGlobals(files: readonly ts.SourceFile[], checker: ts.TypeChecker, globals: Globals): Map<ts.Symbol, string> {
+function findGlobals(files: readonly ts.SourceFile[], checker: ts.TypeChecker, globals: Globals, wholeSkipped: Map<ts.Symbol, string>): Map<ts.Symbol, string> {
   const top = new Map<ts.Symbol, ts.VariableDeclaration>();
   for (const file of files)
     for (const s of file.statements)
@@ -479,14 +504,15 @@ function findGlobals(files: readonly ts.SourceFile[], checker: ts.TypeChecker, g
     out.set(sym, globals.declare(d, (d.name as ts.Identifier).text, d.getSourceFile().fileName));
   }
   // A class's static field is a global too, C%static%f: one cell, which the
-  // class declaration initializes where it runs in the file's main.
+  // class declaration initializes where it runs in the file's main. A class
+  // skipped whole keeps its own.
   for (const file of files)
     for (const s of file.statements)
-      if (ts.isClassDeclaration(s) && s.name)
+      if (ts.isClassDeclaration(s) && s.name && !wholeSkipped.has(checker.getSymbolAtLocation(s.name)!))
         for (const m of s.members)
-          if (ts.isPropertyDeclaration(m) && isStatic(m) && ts.isIdentifier(m.name)) {
+          if (ts.isPropertyDeclaration(m) && isStatic(m) && memberName(m.name) !== undefined) {
             const sym = checker.getSymbolAtLocation(m.name);
-            if (sym) out.set(sym, globals.declare(m, `${s.name.text}%static%${m.name.text}`, file.fileName));
+            if (sym) out.set(sym, globals.declare(m, `${s.name.text}%static%${memberName(m.name)}`, file.fileName));
           }
   return out;
 }
@@ -554,16 +580,8 @@ function translateClass(ctx: Ctx, decl: ts.ClassDeclaration): C.Decl[] {
   const src = (n: ts.Node) => ({ file: ctx.report.file(file.fileName), line: lineOf(n) });
   if (!decl.name) return [{ d: "skipped", name: "%anonymous", reason: "class without a name", src: src(decl) }];
   const sym = ch.getSymbolAtLocation(decl.name)!;
-  // A decorator runs code when the class is declared, and may replace the
-  // class or its members.
-  const decorated = (n: ts.Node) => ts.canHaveDecorators(n) && (ts.getDecorators(n)?.length ?? 0) > 0;
-  const decoratedMember = decl.members.find((m) => decorated(m) || (ts.isMethodDeclaration(m) || ts.isConstructorDeclaration(m)) && m.parameters.some(decorated));
-  if (decorated(decl) || decoratedMember) {
-    const e = new Unsupported("a decorator", decoratedMember ?? decl);
-    const reason = `${e.construct} (line ${lineOf(e.node!)})`;
-    ctx.report.skips.push({ name: decl.name.text, src: ctx.report.where(decl), reason });
-    return [{ d: "skipped", name: decl.name.text, reason, src: src(decl) }];
-  }
+  const whole = ctx.wholeSkipped.get(sym);
+  if (whole !== undefined) return skippedClass(ctx, decl, whole);
   const instance = ch.getDeclaredTypeOfSymbol(sym);
   const skip = (name: string, node: ts.Node, e: Unsupported): C.Decl => {
     const reason = e.node ? `${e.construct} (line ${lineOf(e.node)})` : e.construct;
@@ -580,23 +598,43 @@ function translateClass(ctx: Ctx, decl: ts.ClassDeclaration): C.Decl[] {
   const cls = ctx.globals.typeName(sym);
   const classTparams = decl.typeParameters?.map((p) => p.name.text) ?? [];
   const method: Method = { instance, self, classTparams };
-  const out: C.Decl[] = [];
+  const out: C.Decl[] = [classDecl(ctx, decl, instance, cls)];
   const fresh = new Fresh();
   for (const m of decl.members) {
-    if (!ts.isMethodDeclaration(m) || !m.body || !ts.isIdentifier(m.name)) continue;
+    if (!(ts.isMethodDeclaration(m) || ts.isGetAccessor(m) || ts.isSetAccessor(m)) || !m.body || memberName(m.name) === undefined) continue;
     const isStatic = !!(ts.getCombinedModifierFlags(m) & ts.ModifierFlags.Static);
-    const name = isStatic ? `${cls}%static%${m.name.text}` : `${cls}%${m.name.text}`;
+    // A getter or setter of x is the function Cls%get%x or Cls%set%x.
+    const own = memberName(m.name)!;
+    const member = ts.isGetAccessor(m) ? `get%${own}` : ts.isSetAccessor(m) ? `set%${own}` : own;
+    const name = isStatic ? `${cls}%static%${member}` : `${cls}%${member}`;
     ctx.originals.set(name, () => originalMethod(ctx, m));
     try {
       suppressed(m);
-      const lam = new FunctionTranslator(ctx, m, new Fresh(), isStatic ? undefined : method).lam(new Env());
+      const ft = new FunctionTranslator(ctx, m, new Fresh(), isStatic ? undefined : method);
+      if (isStatic) ft.staticThis = sym;
+      const lam = ft.lam(new Env());
       ctx.report.translated.push(name);
       out.push({ d: "fun", name, lam, src: src(m) });
     } catch (e) {
       if (!(e instanceof Unsupported)) throw e;
       const d = skip(name, m, e);
       const original = withOriginal(ctx, name, () => originalMethod(ctx, m));
-      out.push(original ? { ...d, original } as C.Decl : d);
+      // Its original code runs at its signature, the instance first, so
+      // the class's other functions can still call it.
+      let ty: C.Ty | undefined;
+      try {
+        const sig = ch.getSignatureFromDeclaration(m);
+        const st = sig && ctx.types.withThis(self, () => ctx.types.signature(sig));
+        const arrow = st?.t === "forall" ? st.body : st;
+        if (st && arrow?.t === "arrow") {
+          const full: C.Ty = isStatic ? arrow : { t: "arrow", params: [self, ...arrow.params], ret: arrow.ret };
+          const vars = [...(isStatic ? [] : classTparams), ...(st.t === "forall" ? st.vars : [])];
+          ty = vars.length ? { t: "forall", vars, body: full } : full;
+        }
+      } catch (e2) {
+        if (!(e2 instanceof Unsupported)) throw e2;
+      }
+      out.push(original ? { ...d, ...(ty ? { ty } : {}), original } as C.Decl : d);
     }
   }
   const ctor = decl.members.find(ts.isConstructorDeclaration);
@@ -604,10 +642,15 @@ function translateClass(ctx: Ctx, decl: ts.ClassDeclaration): C.Decl[] {
     for (const m of decl.members) if (!ts.isMethodDeclaration(m)) suppressed(m);
     const t = new FunctionTranslator(ctx, ctor ?? [], fresh, undefined);
     const fields = t.fieldsLam(decl, ctor, method);
+    const init = t.init && new FunctionTranslator(ctx, ctor!, fresh, method).initLam(t.init, method);
     out.push({ d: "fun", name: `${cls}%fields`, lam: fields, src: src(ctor ?? decl) });
     ctx.report.translated.push(`${cls}%fields`);
+    if (init) {
+      out.push({ d: "fun", name: `${cls}%init`, lam: init, src: src(ctor!) });
+      ctx.report.translated.push(`${cls}%init`);
+    }
     if (!(ts.getCombinedModifierFlags(decl) & ts.ModifierFlags.Abstract)) {
-      out.push({ d: "fun", name: `${cls}%new`, lam: t.newLam(decl, method, fields), src: src(ctor ?? decl) });
+      out.push({ d: "fun", name: `${cls}%new`, lam: t.newLam(decl, method, fields, t.init?.carried), src: src(ctor ?? decl) });
       ctx.report.translated.push(`${cls}%new`);
     }
   } catch (e) {
@@ -635,6 +678,168 @@ function translateClass(ctx: Ctx, decl: ts.ClassDeclaration): C.Decl[] {
   return out;
 }
 
+// The classes skipped whole, and why: a decorator, which runs code when the
+// class is declared and may replace the class or its members; a file tsc
+// does not check; or an instance type the core has no counterpart for.
+function findWholeSkipped(files: readonly ts.SourceFile[], checker: ts.TypeChecker, types: Types): Map<ts.Symbol, string> {
+  const out = new Map<ts.Symbol, string>();
+  const decorated = (n: ts.Node) => ts.canHaveDecorators(n) && (ts.getDecorators(n)?.length ?? 0) > 0;
+  for (const file of files)
+    for (const decl of file.statements) {
+      if (!ts.isClassDeclaration(decl) || !decl.name) continue;
+      const sym = checker.getSymbolAtLocation(decl.name);
+      if (!sym) continue;
+      const member = decl.members.find((m) => decorated(m) || (ts.isMethodDeclaration(m) || ts.isConstructorDeclaration(m)) && m.parameters.some(decorated));
+      if (hasNoCheck(file)) out.set(sym, "in a file with // @ts-nocheck, which tsc does not check");
+      else if (decorated(decl) || member) out.set(sym, `a decorator (line ${lineOf(member ?? decl)})`);
+      else
+        try {
+          types.ty(checker.getDeclaredTypeOfSymbol(sym));
+        } catch (e) {
+          if (!(e instanceof Unsupported)) throw e;
+          out.set(sym, e.node ? `${e.construct} (line ${lineOf(e.node)})` : e.construct);
+        }
+    }
+  return out;
+}
+
+// The classes declared inside a function that can be translated as if
+// declared at the top level: named, undecorated, with no static fields or
+// blocks, with an instance type the core has, and using no name the function
+// declares. (Each run of the function makes a new class in JavaScript; here
+// they are one class.)
+function findHoisted(files: readonly ts.SourceFile[], checker: ts.TypeChecker, types: Types): Set<ts.ClassDeclaration> {
+  const out = new Set<ts.ClassDeclaration>();
+  const decorated = (n: ts.Node) => ts.canHaveDecorators(n) && (ts.getDecorators(n)?.length ?? 0) > 0;
+  const within = (d: ts.Node, n: ts.Node) => d.getSourceFile() === n.getSourceFile() && d.pos >= n.pos && d.end <= n.end;
+  const consider = (c: ts.ClassDeclaration, fn: ts.Node) => {
+    if (!c.name || decorated(c) || c.members.some((m) => decorated(m) || (isStatic(m) && !ts.isMethodDeclaration(m)))) return;
+    let captures = false;
+    const visit = (n: ts.Node): void => {
+      if (captures) return;
+      if (ts.isIdentifier(n)) {
+        const sym = checker.getSymbolAtLocation(n);
+        const d = sym?.valueDeclaration ?? sym?.declarations?.[0];
+        if (d && within(d, fn) && !within(d, c)) captures = true;
+      }
+      ts.forEachChild(n, visit);
+    };
+    ts.forEachChild(c, visit);
+    if (captures) return;
+    try {
+      types.ty(checker.getDeclaredTypeOfSymbol(checker.getSymbolAtLocation(c.name)!));
+    } catch (e) {
+      if (!(e instanceof Unsupported)) throw e;
+      return;
+    }
+    out.add(c);
+  };
+  const walk = (n: ts.Node, fn: ts.Node | undefined): void => {
+    if (fn && ts.isClassDeclaration(n)) consider(n, fn);
+    const outer = fn ?? (isFunctionNode(n) ? n : undefined);
+    ts.forEachChild(n, (c) => walk(c, outer));
+  };
+  for (const f of files) walk(f, undefined);
+  return out;
+}
+
+// A class skipped whole: the class itself as its original code; its
+// constructor function, which builds an instance with new and gives it the
+// core's brand and method slots, at the constructor's signature when the
+// core has one; and its static methods, the class's own.
+function skippedClass(ctx: Ctx, decl: ts.ClassDeclaration, reason: string): C.Decl[] {
+  const ch = ctx.checker;
+  const sym = ch.getSymbolAtLocation(decl.name!)!;
+  const cls = ctx.globals.typeName(sym);
+  const src = { file: ctx.report.file(decl.getSourceFile().fileName), line: lineOf(decl) };
+  const out: C.Decl[] = [];
+  ctx.report.skips.push({ name: decl.name!.text, src: ctx.report.where(decl), reason });
+  const klass = classDecl(ctx, decl, ch.getDeclaredTypeOfSymbol(sym), cls);
+  const original = withOriginal(ctx, decl.name!.text, () => originalClass(ctx, decl));
+  if (!original) return [{ d: "skipped", name: decl.name!.text, reason, src }];
+  out.push({ ...klass, original });
+  const methods = ch.getPropertiesOfType(ch.getDeclaredTypeOfSymbol(sym)).filter((p) => p.flags & ts.SymbolFlags.Method).map((p) => p.name);
+  let ty: C.Ty | undefined;
+  try {
+    const sig = ch.getSignaturesOfType(ch.getTypeOfSymbol(sym), ts.SignatureKind.Construct)[0];
+    ty = sig && ctx.types.signature(sig);
+  } catch (e) {
+    if (!(e instanceof Unsupported)) throw e;
+  }
+  if (!(ts.getCombinedModifierFlags(decl) & ts.ModifierFlags.Abstract))
+    out.push({ d: "skipped", name: `${cls}%new`, ...(ty ? { ty } : {}), reason, src, original: originalClassNew(ctx, cls, methods, accessors(ch, sym, ts.SymbolFlags.GetAccessor), accessors(ch, sym, ts.SymbolFlags.SetAccessor)) });
+  for (const m of decl.members)
+    if (ts.isMethodDeclaration(m) && isStatic(m) && ts.isIdentifier(m.name) && m.body) {
+      const name = `${cls}%static%${m.name.text}`;
+      let mty: C.Ty | undefined;
+      try {
+        const sig = ch.getSignatureFromDeclaration(m);
+        mty = sig && ctx.types.signature(sig);
+      } catch (e) {
+        if (!(e instanceof Unsupported)) throw e;
+      }
+      out.push({ d: "skipped", name, ...(mty ? { ty: mty } : {}), reason, src: { ...src, line: lineOf(m) }, original: originalStatic(ctx, cls, m.name.text) });
+    }
+  return out;
+}
+
+// The class itself, for the backend: its parent, and its instances' keys
+// that are not data.
+function classDecl(ctx: Ctx, decl: ts.ClassDeclaration, instance: ts.Type, cls: string): C.Class {
+  const ch = ctx.checker;
+  const out: C.Class = { d: "class", name: cls, src: { file: ctx.report.file(decl.getSourceFile().fileName), line: lineOf(decl) } };
+  const base = ch.getBaseTypes(instance as ts.InterfaceType)[0];
+  if (base) {
+    const b = ((base as ts.TypeReference).target ?? base).symbol;
+    out.parent = fromLibrary(b) ? { library: b.name } : { class: ctx.globals.typeName(b) };
+  }
+  const props = ch.getPropertiesOfType(instance);
+  const hidden = [
+    ...props.filter((p) => p.flags & ts.SymbolFlags.Method || p.name.startsWith("#")).map((p) => p.name),
+    ...props.filter((p) => p.flags & ts.SymbolFlags.GetAccessor).map((p) => `get%${p.name}`),
+    ...props.filter((p) => p.flags & ts.SymbolFlags.SetAccessor).map((p) => `set%${p.name}`),
+  ];
+  if (hidden.length) out.hidden = hidden;
+  // Its own getters and setters, which its printed class has for code
+  // outside the core.
+  const own = (get: boolean) => decl.members.filter((m) => (get ? ts.isGetAccessor(m) : ts.isSetAccessor(m)) && !isStatic(m) && !!m.name && ts.isIdentifier(m.name))
+    .map((m) => (m.name as ts.Identifier).text);
+  if (own(true).length) out.getters = own(true);
+  if (own(false).length) out.setters = own(false);
+  return out;
+}
+
+// An instance of a class with a getter or setter x, used at an object type
+// that is not one of the class's own and has a field x. Its slot is get%x,
+// not x, so the checker would refuse it, and the whole program with it;
+// refusing here skips only the function.
+function refuseGetterAsField(ch: ts.TypeChecker, decl: ts.Type[], expected: ts.Type): void {
+  const classOf = (t: ts.Type) => {
+    const sym = ((t as ts.TypeReference).target ?? t).symbol;
+    const d = sym?.declarations?.find(ts.isClassDeclaration);
+    return d && !d.getSourceFile().isDeclarationFile ? sym : undefined;
+  };
+  for (const m of decl) {
+    const cls = classOf(m);
+    if (!cls) continue;
+    const accessors = ch.getPropertiesOfType(m).filter((p) => p.flags & (ts.SymbolFlags.GetAccessor | ts.SymbolFlags.SetAccessor));
+    if (!accessors.length) continue;
+    const chain = classChain(ch, m).map((c) => c.symbol);
+    for (const e of members(expected)) {
+      if (!(e.flags & ts.TypeFlags.Object)) continue;
+      const ec = classOf(e);
+      if (ec && chain.includes(ec)) continue;
+      const hit = accessors.find((a) => ch.getPropertyOfType(e, a.name));
+      if (hit) throw new Unsupported(`an instance with a getter or setter ${hit.name} used as a type with a field ${hit.name}`);
+    }
+  }
+}
+
+// The names of a class's instance getters or setters, own and inherited.
+function accessors(ch: ts.TypeChecker, cls: ts.Symbol, flag: ts.SymbolFlags): string[] {
+  return ch.getPropertiesOfType(ch.getDeclaredTypeOfSymbol(cls)).filter((p) => p.flags & flag).map((p) => p.name);
+}
+
 // Whether a file opts out of type checking with // @ts-nocheck before its
 // first statement.
 function hasNoCheck(file: ts.SourceFile): boolean {
@@ -654,7 +859,7 @@ function uncheckedFile(ctx: Ctx, file: ts.SourceFile): C.Decl[] {
   const top: ts.Statement[] = [];
   for (const s of file.statements) {
     if (ts.isFunctionDeclaration(s) && s.body) skip(ctx.globals.declare(s, s.name?.text ?? `default%${stem(file.fileName)}`, file.fileName), s, () => originalFunction(ctx, s));
-    else if (ts.isClassDeclaration(s) && s.name) skip(`${s.name.text}%new`, s);
+    else if (ts.isClassDeclaration(s) && s.name) out.push(...skippedClass(ctx, s, reason));
     else if (!(ts.isTypeAliasDeclaration(s) || ts.isInterfaceDeclaration(s) || ts.isImportDeclaration(s)
       || ts.isExportDeclaration(s) || ts.isEmptyStatement(s) || ts.isEnumDeclaration(s) || ts.isFunctionDeclaration(s))) top.push(s);
   }
@@ -689,8 +894,14 @@ class FunctionTranslator {
   private uninit = new Set<ts.Symbol>();
   // The core name and type of this, inside a method or an arrow within one.
   private thisBinding?: { core: string; ts: ts.Type };
-  // While translating a constructor: the values assigned to this's fields.
-  private ctorValues?: Map<string, C.Value>;
+  // While translating a constructor before the instance exists: each this.f
+  // is a local of the field's symbol.
+  private ctorFields = false;
+  // In a static method, static block, or static field initializer: the
+  // class, which this is there.
+  staticThis?: ts.Symbol;
+  // The constructor's statements that run on the instance, if any (fieldsLam).
+  init?: { stmts: ts.Statement[]; carried: ts.Symbol[] };
   // While translating an optional chain, a?.b.c: the base already tested
   // non-nullish, the ?. points already handled, and the chains being
   // translated plainly.
@@ -743,7 +954,7 @@ class FunctionTranslator {
     if (ts.canHaveModifiers(node) && ts.getModifiers(node)?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword))
       throw new Unsupported("an async function", node);
     if (!ts.isConstructorDeclaration(node) && node.asteriskToken) throw new Unsupported("a generator", node);
-    if (!this.method && !this.thisBinding && usesThis(node)) throw new Unsupported("this outside a class method", node);
+    if (!this.method && !this.thisBinding && !this.staticThis && usesThis(node)) throw new Unsupported("this outside a class method", node);
     const tparams = [...(this.method?.classTparams ?? []), ...(node.typeParameters?.map((p) => p.name.text) ?? [])];
     const params: { x: string; ty: C.Ty }[] = [];
     if (this.method) {
@@ -768,22 +979,29 @@ class FunctionTranslator {
     return lam;
   }
 
-  // Cls%fields: the constructor, restricted as main_named restricts a Python
-  // __init__ to assigning fields. It runs the parent's fields function on the
-  // arguments to super(...), then the field initializers, then each
-  // this.f = e, and returns every field's value in a closed row.
+  // Cls%fields: the constructor, up to the point where it uses the instance
+  // (main_named restricts a Python __init__ to assigning fields). It runs the
+  // parent's fields function on the arguments to super(...), then the field
+  // initializers, then the constructor's statements, in which each this.f is
+  // a local, as the instance does not exist yet. It returns every field's
+  // value in a closed row. A field the core cannot see assigned on every path
+  // is cast where the row is built, as a let without an initializer is.
+  //
+  // The statements from the first that uses this otherwise, as to call a
+  // method, are Cls%init, which Cls%new runs on the instance once it exists
+  // (initLam). The locals they use are passed to it through the row.
   fieldsLam(decl: ts.ClassDeclaration, ctor: ts.ConstructorDeclaration | undefined, m: Method): C.Lam {
     return this.types.withThis(m.self, () => {
       const ch = this.checker;
       const env = new Env();
       const seq = new Seq(this.fresh);
-      const values = new Map<string, C.Value>();
       const base = ch.getBaseTypes(m.instance as ts.InterfaceType)[0];
       const stmts = [...(ctor?.body?.statements ?? [])];
       let params: { x: string; ty: C.Ty }[];
       let superArgs: C.Value[] = [];
       if (ctor) {
         params = ctor.parameters.map((p) => this.param(p, env, seq));
+        if (ctor.body) this.hoistVars([ctor.body], env, seq);
       } else if (base) {
         // No constructor in a subclass: the parent's, unchanged.
         const sig = ch.getSignaturesOfType(ch.getTypeOfSymbol(ch.getSymbolAtLocation(decl.name!)!), ts.SignatureKind.Construct)[0];
@@ -792,21 +1010,30 @@ class FunctionTranslator {
       } else {
         params = [];
       }
-      this.ctorValues = values;
-      try {
-        if (base) {
-          const baseSym = ((base as ts.TypeReference).target ?? base).symbol;
-          let superCall: ts.CallExpression | undefined;
-          if (ctor) {
-            const first = stmts.shift();
-            const call = first && ts.isExpressionStatement(first) ? skipParens(first.expression) : undefined;
-            if (!call || !ts.isCallExpression(call) || call.expression.kind !== ts.SyntaxKind.SuperKeyword)
-              throw new Unsupported("a subclass constructor that does not begin with super(...)", first ?? ctor);
-            superCall = call;
-          }
-          if (fromLibrary(baseSym)) {
-            this.libraryBase(decl, base, superCall, params, values, env, seq);
-          } else {
+      const fields = new Map<string, ts.Symbol>();
+      let libCtor: LibCtor | undefined;
+      // A field's value so far: a local of the field's symbol.
+      const setField = (sym: ts.Symbol, v: C.Value) => {
+        fields.set(sym.name, sym);
+        const x = v.v === "var" ? v.x : (seq.bind(C.val(v)) as { x: string }).x;
+        env.locals.set(sym, { core: x, known: members(ch.getTypeOfSymbol(sym)) });
+      };
+      if (base) {
+        const baseSym = ((base as ts.TypeReference).target ?? base).symbol;
+        let superCall: ts.CallExpression | undefined;
+        if (ctor) {
+          const first = stmts.shift();
+          const call = first && ts.isExpressionStatement(first) ? skipParens(first.expression) : undefined;
+          if (!call || !ts.isCallExpression(call) || call.expression.kind !== ts.SyntaxKind.SuperKeyword)
+            throw new Unsupported("a subclass constructor that does not begin with super(...)", first ?? ctor);
+          superCall = call;
+        }
+        if (fromLibrary(baseSym)) {
+          libCtor = this.libraryBase(decl, base, superCall, params, env, seq);
+        } else {
+          const parentCtor = baseSym.declarations?.find(ts.isClassDeclaration)?.members.find(ts.isConstructorDeclaration);
+          if (parentCtor && ctorSplit(ch, ctorStatements(parentCtor)) >= 0)
+            throw new Unsupported("a subclass of a class whose constructor uses this", decl);
           if (superCall) {
             const rs = superCall.arguments.map((a) => this.expr(a, env, seq));
             superArgs = this.packArgs(ch.getResolvedSignature(superCall)!, rs, seq);
@@ -817,77 +1044,186 @@ class FunctionTranslator {
           if (targs.length) f = seq.bind({ e: "tapp", v: f, tys: targs.map((t) => this.types.ty(t)) });
           const pf = seq.bind(superCall ? this.appFor(ch.getResolvedSignature(superCall)!, f, superArgs) : C.app(f, superArgs));
           for (const p of ch.getPropertiesOfType(base))
-            if (p.flags & ts.SymbolFlags.Property) values.set(p.name, seq.bind({ e: "read", v: pf, key: C.name(p.name) }));
-          }
+            if (p.flags & ts.SymbolFlags.Property && !fromLibraryDecl(p)) setField(p, seq.bind({ e: "read", v: pf, key: C.name(p.name) }));
+          const lib = this.ctx.libraryCtors.get(parent);
+          if (lib) libCtor = { ...lib, args: lib.args.map((_, i) => seq.bind({ e: "read", v: pf, key: C.name(`super%${i}`) })) };
+          else if (classChain(ch, base).some((c) => fromLibrary(c.symbol)))
+            throw new Unsupported("a subclass of a class with a library base whose constructor was not translated first", decl);
         }
-        if (ctor)
-          for (const p of ctor.parameters)
-            if (ts.isIdentifier(p.name) && ts.getCombinedModifierFlags(p) & ts.ModifierFlags.ParameterPropertyModifier)
-              values.set(p.name.text, this.use(this.ident(p.name, env, seq), ch.getTypeAtLocation(p), seq));
-        for (const member of decl.members) {
-          if (!ts.isPropertyDeclaration(member) || ts.getCombinedModifierFlags(member) & ts.ModifierFlags.Static) continue;
-          if (!ts.isIdentifier(member.name)) continue;
-          const fieldTs = ch.getTypeAtLocation(member);
-          if (member.initializer) values.set(member.name.text, this.use(this.expr(member.initializer, env, seq), fieldTs, seq));
-          else if (!values.has(member.name.text)) values.set(member.name.text, C.undef);
-        }
-        for (const st of stmts) {
-          const e = ts.isExpressionStatement(st) ? skipParens(st.expression) : undefined;
-          const lhs = e && ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.EqualsToken ? skipParens(e.left) : undefined;
-          if (!e || !lhs || !ts.isPropertyAccessExpression(lhs) || lhs.expression.kind !== ts.SyntaxKind.ThisKeyword)
-            throw new Unsupported("a constructor statement other than this.f = e", st);
-          const r = this.expr((e as ts.BinaryExpression).right, env, seq);
-          values.set(lhs.name.text, this.use(r, this.declaredProperty(lhs), seq));
-        }
-      } finally {
-        this.ctorValues = undefined;
       }
-      const fieldProps = ch.getPropertiesOfType(m.instance).filter((p) => p.flags & ts.SymbolFlags.Property);
-      const inits: C.Init[] = fieldProps.map((p) => ({
-        key: C.name(p.name), mode: "imm", ty: this.types.ty(ch.getTypeOfSymbol(p)), v: values.get(p.name) ?? C.undef,
-      }));
-      const ret: C.Ty = C.and([C.anon, { t: "row", open: false, fields: inits.map((i) => ({ key: i.key, mode: "imm", ty: i.ty })) }]);
-      const lam: C.Lam = { v: "lam", params, ret, body: seq.done({ e: "new", tok: "", fields: inits }) };
+      if (libCtor) this.ctx.libraryCtors.set(this.ctx.globals.typeName(m.instance.symbol), libCtor);
+      if (ctor)
+        for (const p of ctor.parameters)
+          if (ts.isIdentifier(p.name) && ts.getCombinedModifierFlags(p) & ts.ModifierFlags.ParameterPropertyModifier) {
+            const prop = ch.getSymbolsOfParameterPropertyDeclaration(p, p.name.text)[1];
+            if (prop) fields.set(prop.name, prop);
+          }
+      for (const member of decl.members) {
+        if (!ts.isPropertyDeclaration(member) || ts.getCombinedModifierFlags(member) & ts.ModifierFlags.Static) continue;
+        if (memberName(member.name) === undefined) continue;
+        const sym = ch.getSymbolAtLocation(member.name)!;
+        fields.set(sym.name, sym);
+        if (member.initializer) {
+          this.assignR(member.name as ts.Identifier, sym, this.expr(member.initializer, env, seq), env, seq, true);
+        } else if (!env.locals.has(sym)) {
+          // Undefined until the constructor assigns it.
+          this.uninit.add(sym);
+          const x = this.fresh.local(sym.name);
+          seq.named(x, C.val(C.undef));
+          env.locals.set(sym, { core: x, known: [ch.getUndefinedType()] });
+        }
+      }
+      const split = ctorSplit(ch, stmts);
+      const before = split < 0 ? stmts : stmts.slice(0, split);
+      const after = split < 0 ? [] : stmts.slice(split);
+      checkConstructor(ch, before, after, [...fields.values()]);
+      // A library base's own fields are on the object its constructor builds.
+      const fieldProps = ch.getPropertiesOfType(m.instance).filter((p) => p.flags & ts.SymbolFlags.Property && !fromLibraryDecl(p));
+      const carried = after.length ? carriedLocals(ch, after, ctor!) : [];
+      const fieldTy = (p: ts.Symbol) => this.types.ty(ch.getTypeOfSymbol(p));
+      const rowFields: C.Field[] = [
+        ...fieldProps.map((p) => ({ key: C.name(p.name), mode: "imm" as C.Mode, ty: fieldTy(p) })),
+        ...carried.map((sym, i) => ({ key: C.name(initKey(carried, i)), mode: "imm" as C.Mode, ty: this.localTy(sym) })),
+        ...(libCtor?.params ?? []).map((ty, i) => ({ key: C.name(`super%${i}`), mode: "imm" as C.Mode, ty })),
+      ];
+      const ret: C.Ty = C.and([C.anon, { t: "row", open: false, fields: rowFields }]);
+      this.resultTy = ret;
+      const assignedAfter = new Set<ts.Symbol>();
+      const visitAfter = (n: ts.Node): void => {
+        const id = assignedIdentifier(n);
+        const sym = id && ts.isPropertyAccessExpression(id.parent) && ch.getSymbolAtLocation(id);
+        if (sym) assignedAfter.add(sym);
+        ts.forEachChild(n, visitAfter);
+      };
+      after.forEach(visitAfter);
+      const end: Cont = {
+        run: (e) => {
+          // The instance is built with every field, so one the statements
+          // after assign must be assigned by now.
+          for (const sym of assignedAfter)
+            if (this.uninit.has(sym)) throw new Unsupported(`this.${sym.name} assigned only after the constructor uses this`, ctor);
+          const s2 = new Seq(this.fresh);
+          const inits: C.Init[] = fieldProps.map((p) => {
+            const sym = fields.get(p.name);
+            const local = sym && e.locals.get(sym);
+            let v: C.Value = local ? C.v(local.core) : C.undef;
+            const declared = ch.getTypeOfSymbol(p);
+            const known = local ? local.known : [ch.getUndefinedType()];
+            if (!known.every((k) => ch.isTypeAssignableTo(k, declared)))
+              v = s2.bind({ e: "cast", ty: C.not(C.undefinedTy), v });
+            return { key: C.name(p.name), mode: "imm", ty: fieldTy(p), v };
+          });
+          carried.forEach((sym, i) => {
+            const local = e.locals.get(sym);
+            if (!local || local.cell) throw new Unsupported(`a constructor whose later statements use ${sym.name}`, ctor);
+            inits.push({ key: C.name(initKey(carried, i)), mode: "imm", ty: this.localTy(sym), v: C.v(local.core) });
+          });
+          libCtor?.args.forEach((v, i) => inits.push({ key: C.name(`super%${i}`), mode: "imm", ty: libCtor!.params[i], v }));
+          return s2.done({ e: "new", tok: "", fields: inits });
+        },
+        cheap: false,
+      };
+      // After a statement of the body itself assigns a field, the field is
+      // assigned on every path, so a later join need not admit undefined.
+      const run = (i: number, e: Env): C.Expr => {
+        if (i >= before.length) return end.run(e);
+        const st = before[i];
+        return this.stmt(st, e, {
+          run: (e2) => {
+            const lhs = ts.isExpressionStatement(st) ? assignedIdentifier(skipParens(st.expression)) : undefined;
+            const sym = lhs && ch.getSymbolAtLocation(lhs);
+            if (sym && [...fields.values()].includes(sym)) this.uninit.delete(sym);
+            return run(i + 1, e2);
+          },
+          cheap: false,
+        }, {});
+      };
+      this.ctorFields = true;
+      let body: C.Expr;
+      try {
+        body = run(0, env);
+      } finally {
+        this.ctorFields = false;
+      }
+      this.init = after.length ? { stmts: after, carried } : undefined;
+      const lam: C.Lam = { v: "lam", params, ret, body: seq.done(body) };
       if (m.classTparams.length) lam.tparams = m.classTparams;
       if (ctor?.parameters.at(-1)?.dotDotDotToken) lam.rest = true;
       return lam;
     });
   }
 
-  // A class extending a library class, such as class MyError extends Error:
-  // "a class with a library base carries the base's brands" (main_named,
-  // Python front end). super(...) builds a base object with the library
-  // constructor, and the base's fields, read with its getter primitives, are
-  // flattened into the row like any parent's. A base with methods would need
-  // its hidden state, so only a base whose fields are all data is accepted.
+  // Cls%init: a constructor's statements from the first that uses the
+  // instance, on the instance, with the locals they use from before.
+  initLam(init: { stmts: ts.Statement[]; carried: ts.Symbol[] }, m: Method): C.Lam {
+    return this.types.withThis(m.self, () => {
+      const env = new Env();
+      const seq = new Seq(this.fresh);
+      const x = this.fresh.local("this");
+      this.thisBinding = { core: x, ts: m.instance };
+      const params = [{ x, ty: m.self }];
+      for (const sym of init.carried) {
+        const p = this.fresh.local(sym.name);
+        env.locals.set(sym, { core: p, known: this.localTypes(sym) });
+        params.push({ x: p, ty: this.localTy(sym) });
+      }
+      this.resultTy = C.undefinedTy;
+      const end: Cont = { run: () => C.val(C.undef), cheap: true, end: true };
+      const lam: C.Lam = { v: "lam", params, ret: C.undefinedTy, body: seq.done(this.block(init.stmts, 0, env, end, {})) };
+      if (m.classTparams.length) lam.tparams = m.classTparams;
+      return lam;
+    });
+  }
+
+  // A class extending a library class, such as class MyError extends Error
+  // or class Counter extends Map: "a class with a library base carries the
+  // base's brands" (main_named, Python front end). Its instances are the
+  // objects the library constructor builds, with the class's fields added
+  // (NewWith), so they have the library's hidden state. Here: that
+  // constructor's primitive, and super(...)'s arguments, or with no
+  // constructor, the class's own.
   private libraryBase(decl: ts.ClassDeclaration, base: ts.Type, superCall: ts.CallExpression | undefined,
-    params: { x: string; ty: C.Ty }[], values: Map<string, C.Value>, env: Env, seq: Seq): void {
+    params: { x: string; ty: C.Ty }[], env: Env, seq: Seq): LibCtor {
     const ch = this.checker;
     if (!isLibraryClass(base)) throw new Unsupported("a class extending a library type that is not a class", decl);
-    const props = ch.getPropertiesOfType(base);
-    if (props.some((p) => p.flags & ts.SymbolFlags.Method)) throw new Unsupported("a class extending a library class with methods", decl);
-    const sig = superCall ? ch.getResolvedSignature(superCall) : undefined;
-    const d = sig?.declaration;
-    if (!sig || !d || !ts.isConstructSignatureDeclaration(d)) throw new Unsupported("a library base class without super(...)", decl);
-    const owner = d.parent as ts.InterfaceDeclaration;
-    const ownerSym = ch.getSymbolAtLocation(owner.name)!;
-    const all = (ownerSym.declarations ?? []).flatMap((x) => (ts.isInterfaceDeclaration(x) ? x.members.filter(ts.isConstructSignatureDeclaration) : []));
-    const baseName = this.ctx.globals.typeName(((base as ts.TypeReference).target ?? base).symbol);
-    const name = `${baseName}.new${all.length > 1 ? `#${all.indexOf(d)}` : ""}`;
-    const rs = superCall!.arguments.map((a) => this.expr(a, env, seq));
-    const ctor = ((base as ts.TypeReference).target ?? base).symbol.name;
-    const b = this.libApply(superCall!, name, { k: "new", name: ctor }, d, undefined, [], sig, rs, undefined, env, seq);
-    for (const p of props) {
-      const pd = p.declarations?.[0];
-      if (!pd || !(p.flags & ts.SymbolFlags.Property)) continue;
-      const lib = this.libOf(pd, p.name);
-      if (!this.ctx.prims.has(lib.name)) {
-        const recvTy = this.libReceiverTy(lib, base, decl);
-        this.ctx.prims.set(lib.name, { params: [recvTy], ret: this.types.ty(ch.getTypeOfSymbol(p)), host: { k: "get", name: p.name } });
-      }
-      values.set(p.name, this.primCall(lib.name, [], [b.v], seq));
+    let sig: ts.Signature | undefined;
+    let rs: R[];
+    if (superCall) {
+      sig = ch.getResolvedSignature(superCall);
+      rs = superCall.arguments.map((a) => this.expr(a, env, seq));
+    } else {
+      sig = ch.getSignaturesOfType(ch.getTypeOfSymbol(ch.getSymbolAtLocation(decl.name!)!), ts.SignatureKind.Construct)[0];
+      rs = params.map((p, i) => ({ v: C.v(p.x), decl: members(ch.getTypeOfSymbol(sig!.parameters[i])) }));
     }
-    void params;
+    const d = sig?.declaration;
+    if (!sig || !d || !ts.isConstructSignatureDeclaration(d)) throw new Unsupported("a library base class whose constructor is not found", decl);
+    const all = constructSignatures(ch, d);
+    const target = ((base as ts.TypeReference).target ?? base) as ts.InterfaceType;
+    const name = `${this.ctx.globals.typeName(target.symbol)}.new${all.length > 1 ? `#${all.indexOf(d)}` : ""}`;
+    if (!this.ctx.prims.has(name)) this.ctx.prims.set(name, { ...this.libSig(d, undefined, []), host: { k: "new", name: target.symbol.name } });
+    const prim = this.ctx.prims.get(name)!;
+    // Its type arguments: the call's, or the base type's.
+    const own = ch.getSignatureFromDeclaration(d)?.typeParameters?.length ?? 0;
+    const resolved = superCall ? ch.getTypeArgumentsForResolvedSignature(sig) ?? [] : [];
+    const targs = (resolved.length === own ? resolved : ch.getTypeArguments(base as ts.TypeReference).slice(0, own)).map((t) => this.types.ty(t));
+    if (targs.length !== own) throw new Unsupported("a library base class whose type arguments are not known", decl);
+    const args: C.Value[] = [];
+    const tys: C.Ty[] = [];
+    rs.forEach((r, i) => {
+      const p = sig!.parameters[Math.min(i, sig!.parameters.length - 1)];
+      const pd = p?.valueDeclaration;
+      const isRest = !!(pd && ts.isParameter(pd) && pd.dotDotDotToken);
+      const pTs = p ? ch.getTypeOfSymbol(p) : ch.getUnknownType();
+      const expected = isRest && ch.isArrayType(pTs) ? ch.getTypeArguments(pTs as ts.TypeReference)[0] : pTs;
+      if (i >= prim.params.length && !prim.rest) throw new Unsupported(`more arguments than ${name} takes`, superCall ?? decl);
+      args.push(this.use(r, expected, seq));
+      tys.push(this.types.ty(expected));
+    });
+    while (args.length < prim.params.length) {
+      args.push(C.undef);
+      tys.push(C.undefinedTy);
+    }
+    return { prim: name, targs, args, params: tys };
   }
 
   // Cls%new: the instance row. Its fields come from Cls%fields; its brands
@@ -895,7 +1231,7 @@ class FunctionTranslator {
   // calling the most-derived implementation with the instance, which reaches
   // the closure through a cell set once the row exists (no method can run
   // before then, since a constructor only assigns fields).
-  newLam(decl: ts.ClassDeclaration, m: Method, fields: C.Lam): C.Lam {
+  newLam(decl: ts.ClassDeclaration, m: Method, fields: C.Lam, init?: ts.Symbol[]): C.Lam {
     return this.types.withThis(m.self, () => {
       const ch = this.checker;
       const seq = new Seq(this.fresh);
@@ -905,23 +1241,50 @@ class FunctionTranslator {
       let ff: C.Value = C.v(`${cls}%fields`);
       if (tvars.length) ff = seq.bind({ e: "tapp", v: ff, tys: tvars });
       const f = seq.bind({ ...C.app(ff, params.map((p) => C.v(p.x))), ...(fields.rest ? { spread: true } : {}) } as C.Expr);
+      // A library base's constructor arguments, read first, as its
+      // constructor runs first.
+      const lib = this.ctx.libraryCtors.get(cls);
+      const libArgs = lib ? lib.args.map((_, i) => seq.bind({ e: "read", v: f, key: C.name(`super%${i}`) })) : [];
       const cell = this.fresh.temp("self");
       seq.named(cell, { e: "new", tok: "", fields: [{ key: C.name(C.contents), mode: "mut", ty: C.or([m.self, C.undefinedTy]), v: C.undef }] });
       const chain = classChain(ch, m.instance);
-      const inits: C.Init[] = chain.map((c) => {
+      // On a library constructor's object, the library's brands and members
+      // are already there.
+      const inits: C.Init[] = chain.filter((c) => !(lib && fromLibrary(c.symbol))).map((c) => {
         const name = this.ctx.globals.typeName(c.symbol);
         return { key: brand(name).key, mode: "imm" as C.Mode, ty: brand(name).ty, v: seq.bind({ e: "new", tok: name, fields: [] }) };
       });
       for (const p of ch.getPropertiesOfType(m.instance)) {
+        if (lib && fromLibraryDecl(p)) continue;
         const pTs = ch.getTypeOfSymbol(p);
         if (p.flags & ts.SymbolFlags.Property) {
-          inits.push({ key: C.name(p.name), mode: isClassReadonly(p) ? "imm" : "mut", ty: this.types.ty(pTs), v: seq.bind({ e: "read", v: f, key: C.name(p.name) }) });
+          if (!fromLibraryDecl(p))
+            inits.push({ key: C.name(p.name), mode: isClassReadonly(p) ? "imm" : "mut", ty: this.types.ty(pTs), v: seq.bind({ e: "read", v: f, key: C.name(p.name) }) });
           continue;
+        }
+        for (const kind of ["get", "set"] as const) {
+          // A getter's slot, get%x: () -> T; a setter's, set%x: (T) -> undefined.
+          if (!(p.flags & (kind === "get" ? ts.SymbolFlags.GetAccessor : ts.SymbolFlags.SetAccessor))) continue;
+          const isKind = kind === "get" ? ts.isGetAccessor : ts.isSetAccessor;
+          const impl = chain.find((c) => c.symbol.declarations?.find(ts.isClassDeclaration)?.members.some((mm) =>
+            isKind(mm) && !!mm.body && memberName(mm.name) === p.name && !isStatic(mm)));
+          if (!impl) throw new Unsupported(`${kind}ter ${p.name} with no implementation`, decl);
+          const t = this.types.ty(pTs);
+          const ys = kind === "get" ? [] : [{ x: this.fresh.local(p.name), ty: t }];
+          const body = new Seq(this.fresh);
+          const cur = body.bind({ e: "read", v: C.v(cell), key: C.name(C.contents) });
+          const me = body.bind({ e: "cast", ty: C.not(C.undefinedTy), v: cur });
+          const targs = implTypeArgs(ch, m.instance, impl).map((a) => this.types.ty(a));
+          let g: C.Value = C.v(`${this.ctx.globals.typeName(impl.symbol)}%${kind}%${p.name}`);
+          if (targs.length) g = body.bind({ e: "tapp", v: g, tys: targs });
+          const ret = kind === "get" ? t : C.undefinedTy;
+          const lam: C.Lam = { v: "lam", params: ys, ret, body: body.done(C.app(g, [me, ...ys.map((y) => C.v(y.x))])) };
+          inits.push({ key: C.name(`${kind}%${p.name}`), mode: "imm", ty: { t: "arrow", params: ys.map((y) => y.ty), ret }, v: seq.bind(C.val(lam), "m") });
         }
         if (!(p.flags & ts.SymbolFlags.Method)) continue;
         const impl = chain.find((c) => {
           const d = c.symbol.declarations?.find(ts.isClassDeclaration);
-          return d?.members.some((mm) => ts.isMethodDeclaration(mm) && !!mm.body && ts.isIdentifier(mm.name) && mm.name.text === p.name
+          return d?.members.some((mm) => ts.isMethodDeclaration(mm) && !!mm.body && memberName(mm.name) === p.name
             && !(ts.getCombinedModifierFlags(mm) & ts.ModifierFlags.Static));
         });
         if (!impl) throw new Unsupported(`method ${p.name} with no implementation`, decl);
@@ -946,8 +1309,26 @@ class FunctionTranslator {
         if (rest) lam.rest = true;
         inits.push({ key: C.name(p.name), mode: "imm", ty: slotTy, v: seq.bind(C.val(lam), "m") });
       }
-      const row = seq.bind({ e: "new", tok: "", fields: inits });
+      // Fields in the order JavaScript defines them, as printing shows them.
+      const order = fieldOrder(ch, m.instance);
+      const rank = (i: C.Init) => (i.key.name !== undefined ? order.indexOf(i.key.name) : -1);
+      const fieldInits = inits.filter((i) => rank(i) >= 0).sort((a, b) => rank(a) - rank(b));
+      const isBrand = (i: C.Init) => i.key.name?.startsWith("is%") ?? false;
+      inits.splice(0, inits.length, ...inits.filter(isBrand), ...fieldInits, ...inits.filter((i) => rank(i) < 0 && !isBrand(i)));
+      const row = lib
+        ? seq.bind({
+          e: "newWith", prim: lib.prim, ...(lib.targs.length ? { targs: lib.targs } : {}),
+          args: libArgs, fields: inits,
+        })
+        : seq.bind({ e: "new", tok: "", fields: inits });
       seq.named("_", { e: "write", v: C.v(cell), key: C.name(C.contents), rhs: row });
+      if (init) {
+        // The rest of the constructor, on the instance.
+        const locals = init.map((_, i) => seq.bind({ e: "read", v: f, key: C.name(initKey(init, i)) }));
+        let g: C.Value = C.v(`${cls}%init`);
+        if (tvars.length) g = seq.bind({ e: "tapp", v: g, tys: tvars });
+        seq.named("_", C.app(g, [row, ...locals]));
+      }
       const lam: C.Lam = { v: "lam", params, ret: m.self, body: seq.done(C.val(row)) };
       if (m.classTparams.length) lam.tparams = m.classTparams;
       if (fields.rest) lam.rest = true;
@@ -1072,22 +1453,35 @@ class FunctionTranslator {
     if (ts.isTryStatement(s)) return this.tryStmt(s, env, rest, j);
     if (ts.isForInStatement(s)) throw new Unsupported("for...in", s);
     if (ts.isClassDeclaration(s) && ts.isSourceFile(s.parent)) return this.staticInits(s, env, rest);
-    if (ts.isClassDeclaration(s)) throw new Unsupported("a class declared inside a function", s);
+    // One moved to the top level is translated there.
+    if (ts.isClassDeclaration(s) && this.ctx.hoisted.has(s)) return rest.run(env);
+    if (ts.isClassDeclaration(s)) throw new Unsupported("a class declared inside a function that uses its locals or has static fields", s);
     throw new Unsupported(ts.SyntaxKind[s.kind], s);
   }
 
-  // A top-level class declaration, in its file's main: each static field's
-  // initializer runs, in order, and is written to the field's global.
+  // A top-level class declaration, in its file's main: its static field
+  // initializers and static blocks run in order, and each field's value is
+  // written to its global. In both, this is the class.
   private staticInits(c: ts.ClassDeclaration, env: Env, rest: Cont): C.Expr {
-    const seq = new Seq(this.fresh);
-    for (const m of c.members) {
-      if (ts.isClassStaticBlockDeclaration(m)) throw new Unsupported("a static block", m);
-      if (!ts.isPropertyDeclaration(m) || !isStatic(m) || !m.initializer) continue;
-      if (!ts.isIdentifier(m.name)) throw new Unsupported("a static field with a computed name", m);
-      const r = this.expr(m.initializer, env, seq);
-      this.assignR(m.name, this.symbol(m.name), r, env, seq, true);
-    }
-    return seq.done(rest.run(env));
+    const ch = this.checker;
+    const saved = this.staticThis;
+    this.staticThis = ch.getSymbolAtLocation(c.name!);
+    const parts = c.members.filter((m) => ts.isClassStaticBlockDeclaration(m) || (ts.isPropertyDeclaration(m) && isStatic(m) && !!m.initializer));
+    const go = (i: number, e: Env): C.Expr => {
+      if (i >= parts.length) {
+        this.staticThis = saved;
+        return rest.run(e);
+      }
+      const m = parts[i];
+      if (ts.isClassStaticBlockDeclaration(m)) return this.block(m.body.statements, 0, e.clone(), { run: () => go(i + 1, e), cheap: false }, {});
+      const f = m as ts.PropertyDeclaration;
+      if (memberName(f.name) === undefined) throw new Unsupported("a static field with a computed name", m);
+      const seq = new Seq(this.fresh);
+      const r = this.expr(f.initializer!, e, seq);
+      this.assignR(f.name as ts.Identifier, ch.getSymbolAtLocation(f.name)!, r, e, seq, true);
+      return seq.done(go(i + 1, e));
+    };
+    return go(0, env);
   }
 
   // m.x, with m a namespace import of a program file: the symbol of x.
@@ -1106,8 +1500,8 @@ class FunctionTranslator {
 
   // C.f, a static field of a class in the program: its global's symbol.
   private staticField(e: ts.PropertyAccessExpression): ts.Symbol | undefined {
-    if (!ts.isIdentifier(e.expression)) return undefined;
-    const cls = this.resolved(e.expression);
+    const cls = e.expression.kind === ts.SyntaxKind.ThisKeyword ? this.staticThis
+      : ts.isIdentifier(e.expression) ? this.resolved(e.expression) : undefined;
     if (!cls || !(cls.flags & ts.SymbolFlags.Class) || fromLibrary(cls)) return undefined;
     const sym = this.checker.getSymbolAtLocation(e.name);
     return sym && this.ctx.globalVars.has(sym) ? sym : undefined;
@@ -1228,6 +1622,23 @@ class FunctionTranslator {
     const ch = this.checker;
     const lhs = skipParens(lhs0);
     if (ts.isIdentifier(lhs)) return { k: "name", id: lhs, sym: this.symbol(lhs) };
+    if (ts.isPropertyAccessExpression(lhs) && this.ctorFields && lhs.expression.kind === ts.SyntaxKind.ThisKeyword) {
+      const sym = ch.getSymbolAtLocation(lhs.name);
+      if (!sym || !env.locals.has(sym)) throw new Unsupported(`writing this.${lhs.name.text} before the instance exists`, lhs);
+      return { k: "name", id: lhs.name as ts.Identifier, sym };
+    }
+    if (ts.isPropertyAccessExpression(lhs) && this.accessor(lhs)) {
+      // The setter's slot is read first, as reading it has no effect, so the
+      // write prints as o.x = e.
+      const acc = this.accessor(lhs)!;
+      if (acc.cls) return { k: "accessor", node: lhs, acc };
+      const obj = this.expr(lhs.expression, env, seq);
+      if (!(acc.sym.flags & ts.SymbolFlags.SetAccessor)) return { k: "accessor", node: lhs, obj, acc };
+      const recv = this.receiver(obj, lhs.name.text, seq);
+      if (recv.presence) throw new Unsupported("a setter of a value the core knows only by its tag", lhs);
+      const set = seq.bind({ e: "read", v: recv.value, key: C.name(`set%${lhs.name.text}`) });
+      return { k: "accessor", node: lhs, obj: { ...obj, v: recv.value }, acc, set };
+    }
     if (ts.isPropertyAccessExpression(lhs)) {
       const st = this.staticField(lhs);
       if (st && ts.isIdentifier(lhs.name)) return { k: "name", id: lhs.name, sym: st };
@@ -1264,6 +1675,7 @@ class FunctionTranslator {
     switch (t.k) {
       case "name": return this.readSymbol(t.sym, t.id, env, seq);
       case "field": return this.readField(t.node, t.obj, seq);
+      case "accessor": return this.getter(t.node, t.acc, t.obj, env, seq);
       case "element": return this.readElementOf(t.node, t.arr, t.index, t.arrTs, seq);
       case "slot": {
         const v = seq.bind({ e: "read", v: this.use(t.obj, t.objTs, seq), key: { pos: t.pos } });
@@ -1280,6 +1692,16 @@ class FunctionTranslator {
     const ch = this.checker;
     switch (t.k) {
       case "name": return this.assignR(t.id, t.sym, r, env, seq, false);
+      case "accessor": {
+        // A write through a setter: a call of the slot set%x, or of the
+        // class's static setter.
+        const x = t.node.name.text;
+        if (!(t.acc.sym.flags & ts.SymbolFlags.SetAccessor)) throw new Unsupported("a write to a property with only a getter", t.node);
+        const value = this.use(r, ch.getTypeOfSymbol(t.acc.sym), seq);
+        seq.named("_", C.app(t.acc.cls ? C.v(`${t.acc.cls}%static%set%${x}`) : t.set!, [value]));
+        env.afterCall();
+        return value;
+      }
       case "field": {
         const f = t.node.name.text;
         const recv = this.receiver(t.obj, f, seq);
@@ -2386,10 +2808,10 @@ class FunctionTranslator {
       if (t.flags & ts.TypeFlags.StringLiteral) return { v: { v: "str", s: (t as ts.StringLiteralType).value }, decl: [t] };
       throw new Unsupported("enum member without a constant value", e);
     }
-    if (this.ctorValues && e.expression.kind === ts.SyntaxKind.ThisKeyword) {
-      const v = this.ctorValues.get(f);
-      if (!v) throw new Unsupported(`reading this.${f} before the constructor assigns it`, e);
-      return { v, decl: members(this.declaredProperty(e)) };
+    if (this.ctorFields && e.expression.kind === ts.SyntaxKind.ThisKeyword) {
+      const sym = ch.getSymbolAtLocation(e.name);
+      if (!sym || !env.locals.has(sym)) throw new Unsupported(`reading this.${f} before the instance exists`, e);
+      return this.readSymbol(sym, e, env, seq);
     }
     const st = this.staticField(e);
     if (st) return this.readSymbol(st, e, env, seq);
@@ -2417,6 +2839,9 @@ class FunctionTranslator {
       const ro = this.expr(e.expression, env, seq);
       return this.dictGet(e, ro, { v: "str", s: f }, objTs, d.type, seq);
     }
+    const acc = this.accessor(e);
+    if (acc && e.expression.kind === ts.SyntaxKind.SuperKeyword) return this.superGetter(e, env, seq);
+    if (acc) return this.getter(e, acc, acc.cls ? undefined : this.expr(e.expression, env, seq), env, seq);
     this.refuseDetachedMethod(e);
     const here = ch.getTypeAtLocation(e);
     const declared = this.declaredProperty(e);
@@ -2425,6 +2850,43 @@ class FunctionTranslator {
       return this.readPath(e, path.root, path.fields, members(declared), declared, here, env, seq);
     }
     return this.readField(e, this.expr(e.expression, env, seq), seq);
+  }
+
+  // The getter or setter o.x or C.x reaches, if x is one of a class in the
+  // program.
+  private accessor(e: ts.PropertyAccessExpression): Accessor | undefined {
+    const sym = this.checker.getSymbolAtLocation(e.name);
+    if (!sym || !(sym.flags & (ts.SymbolFlags.GetAccessor | ts.SymbolFlags.SetAccessor))) return undefined;
+    const d = sym.declarations?.find((x) => ts.isGetAccessor(x) || ts.isSetAccessor(x));
+    if (!d || !ts.isClassDeclaration(d.parent) || d.getSourceFile().isDeclarationFile) return undefined;
+    if (!isStatic(d as ts.ClassElement)) return { sym };
+    const cls = this.checker.getSymbolAtLocation(d.parent.name!);
+    return { sym, cls: cls && this.ctx.globals.typeName(cls) };
+  }
+
+  // A read through a getter: a call of the instance's slot get%x, or of the
+  // class's static getter. It runs code, so it drops snapshots as a call does.
+  private getter(e: ts.PropertyAccessExpression, acc: Accessor, ro: R | undefined, env: Env, seq: Seq): R {
+    const ch = this.checker;
+    const x = e.name.text;
+    if (!(acc.sym.flags & ts.SymbolFlags.GetAccessor)) throw new Unsupported("a read of a property with only a setter", e);
+    let v: C.Value;
+    if (acc.cls) {
+      v = seq.bind(C.app(C.v(`${acc.cls}%static%get%${x}`), []));
+    } else {
+      const recv = this.receiver(ro!, x, seq);
+      if (recv.presence) throw new Unsupported("a getter of a value the core knows only by its tag", e);
+      v = seq.bind(C.app(seq.bind({ e: "read", v: recv.value, key: C.name(`get%${x}`) }), []));
+    }
+    env.afterCall();
+    const declared = ch.getTypeOfSymbol(acc.sym);
+    const here = ch.getTypeAtLocation(e);
+    const r: R = { v, decl: members(declared) };
+    if (!r.decl.every((m) => ch.isTypeAssignableTo(m, here))) {
+      r.narrow = here;
+      r.entry = this.ctx.report.narrow(e, declared, here, "pending");
+    }
+    return r;
   }
 
   // A method read other than to call it, const f = o.m or xs.forEach(o.m).
@@ -2585,7 +3047,7 @@ class FunctionTranslator {
     const unknownish = (m: ts.Type) => m.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown);
     const opaque = ro.shallow || ro.decl.some(unknownish) || view.some(unknownish);
     const objects = view.filter(isObjectish);
-    if (opaque || objects.some((m) => !this.checker.getPropertyOfType(m, f))) {
+    if (opaque || objects.some((m) => !propertyOf(this.checker, m, f))) {
       if (ro.entry && (ro.entry.how === "pending" || ro.entry.how === "no cast needed")) ro.entry.how = "presence";
       const has: C.Ty = { t: "row", open: true, fields: [{ key: C.name(f), mode: "ro", ty: C.notTE }] };
       return { value: seq.bind({ e: "cast", ty: has, v: value }), presence: true };
@@ -2604,7 +3066,7 @@ class FunctionTranslator {
     if (ts.isPropertyAccessExpression(callee)) {
       const recvExpr = skipParens(callee.expression);
       const m = callee.name.text;
-      const recvSym = this.resolved(recvExpr);
+      const recvSym = recvExpr.kind === ts.SyntaxKind.ThisKeyword && this.staticThis ? this.staticThis : this.resolved(recvExpr);
       if (ts.isIdentifier(recvExpr) && recvExpr.text === "console" && m === "log" && recvSym && isLibSymbol(recvSym)) {
         const rs = e.arguments.map((a) => this.expr(a, env, seq));
         return { v: this.prim("console.log", rs.map((r) => r.v), seq), decl: [retTs] };
@@ -2623,7 +3085,7 @@ class FunctionTranslator {
       }
       if (ch.isArrayType(recvTs)) return this.arrayMethod(e, recvExpr, recvTs, m, sig, env, seq);
       if (recvExpr.kind === ts.SyntaxKind.SuperKeyword) return this.superCall(e, m, sig, env, seq);
-      if (ts.isIdentifier(recvExpr) && recvSym && recvSym.flags & ts.SymbolFlags.Class && !fromLibrary(recvSym)) {
+      if ((ts.isIdentifier(recvExpr) || (recvExpr.kind === ts.SyntaxKind.ThisKeyword && this.staticThis)) && recvSym && recvSym.flags & ts.SymbolFlags.Class && !fromLibrary(recvSym)) {
         // A static method: a function of its own, Cls%static%m.
         const rs = e.arguments.map((a) => this.expr(a, env, seq));
         let f: C.Value = C.v(`${this.ctx.globals.typeName(recvSym)}%static%${m}`);
@@ -2761,17 +3223,18 @@ class FunctionTranslator {
     const rs = (e.arguments ?? []).map((a) => this.expr(a, env, seq));
     if (sym.flags & ts.SymbolFlags.Class && !fromLibrary(sym)) {
       let f: C.Value = C.v(`${this.ctx.globals.typeName(sym)}%new`);
-      const targs = ch.getTypeArgumentsForResolvedSignature(sig);
-      if (targs?.length) f = seq.bind({ e: "tapp", v: f, tys: targs.map((t) => this.types.ty(t)) });
+      // The class's own type arguments, read off the instance: a constructor
+      // a library base gives it may have type parameters of its own.
+      const n = sym.declarations?.find(ts.isClassDeclaration)?.typeParameters?.length ?? 0;
+      const targs = n ? ch.getTypeArguments(here as ts.TypeReference).slice(0, n) : [];
+      if (targs.length) f = seq.bind({ e: "tapp", v: f, tys: targs.map((t) => this.types.ty(t)) });
       const t = seq.bind(this.appFor(sig, f, this.packArgs(sig, rs, seq)));
       env.afterCall();
       return { v: t, decl: [here] };
     }
     const d = sig.declaration;
     if (!fromLibrary(sym) || !d || !ts.isConstructSignatureDeclaration(d)) throw new Unsupported("new of something other than a class", e);
-    const owner = d.parent as ts.InterfaceDeclaration;
-    const ownerSym = ch.getSymbolAtLocation(owner.name)!;
-    const all = (ownerSym.declarations ?? []).flatMap((x) => (ts.isInterfaceDeclaration(x) ? x.members.filter(ts.isConstructSignatureDeclaration) : []));
+    const all = constructSignatures(ch, d);
     const name = `${callee.text}.new${all.length > 1 ? `#${all.indexOf(d)}` : ""}`;
     return this.libApply(e, name, { k: "new", name: callee.text }, d, undefined, [], sig, rs, undefined, env, seq);
   }
@@ -2782,7 +3245,7 @@ class FunctionTranslator {
     if (!this.method || !this.thisBinding) throw new Unsupported("super outside a method", e);
     const chain = classChain(ch, this.method.instance).slice(1);
     const impl = chain.find((c) => c.symbol.declarations?.find(ts.isClassDeclaration)?.members
-      .some((mm) => ts.isMethodDeclaration(mm) && !!mm.body && ts.isIdentifier(mm.name) && mm.name.text === m));
+      .some((mm) => ts.isMethodDeclaration(mm) && !!mm.body && memberName(mm.name) === m));
     if (!impl) throw new Unsupported(`super.${m} with no implementation`, e);
     const rs = e.arguments.map((a) => this.expr(a, env, seq));
     const tys = [...implTypeArgs(ch, this.method.instance, impl), ...(ch.getTypeArgumentsForResolvedSignature(sig) ?? [])];
@@ -2791,6 +3254,22 @@ class FunctionTranslator {
     const t = seq.bind(this.appFor(sig, f, [C.v(this.thisBinding.core), ...this.packArgs(sig, rs, seq)]));
     env.afterCall();
     return { v: t, decl: members(ch.getReturnTypeOfSignature(sig)) };
+  }
+
+  // super.x, with x a getter: the parent's getter function, on this.
+  private superGetter(e: ts.PropertyAccessExpression, env: Env, seq: Seq): R {
+    const ch = this.checker;
+    const x = e.name.text;
+    if (!this.method || !this.thisBinding) throw new Unsupported("super outside a method", e);
+    const impl = classChain(ch, this.method.instance).slice(1).find((c) => c.symbol.declarations?.find(ts.isClassDeclaration)?.members
+      .some((mm) => ts.isGetAccessor(mm) && !!mm.body && memberName(mm.name) === x));
+    if (!impl) throw new Unsupported(`super.${x} with no getter`, e);
+    const tys = implTypeArgs(ch, this.method.instance, impl);
+    let f: C.Value = C.v(`${this.ctx.globals.typeName(impl.symbol)}%get%${x}`);
+    if (tys.length) f = seq.bind({ e: "tapp", v: f, tys: tys.map((t) => this.types.ty(t)) });
+    const t = seq.bind(C.app(f, [C.v(this.thisBinding.core)]));
+    env.afterCall();
+    return { v: t, decl: members(ch.getTypeAtLocation(e)) };
   }
 
   // --- library operations --------------------------------------------------------------
@@ -2966,9 +3445,27 @@ class FunctionTranslator {
   // number> gives string and number for Map's K and V.
   private receiverTypeArgs(recv: ts.Expression, lib: LibMember, node: ts.Node): ts.Type[] {
     if (lib.ownerParams.length === 0) return [];
-    const t = this.checker.getNonNullableType(this.checker.getTypeAtLocation(recv)) as ts.TypeReference;
-    if (t.target?.symbol !== lib.ownerSym) throw new Unsupported(`${lib.name} inherited from a generic library type`, node);
-    return this.checker.getTypeArguments(t).slice(0, lib.ownerParams.length);
+    const ch = this.checker;
+    let t = ch.getNonNullableType(ch.getTypeAtLocation(recv));
+    // this, in a method: the class.
+    if (t.flags & ts.TypeFlags.TypeParameter) t = ch.getBaseConstraintOfType(t) ?? t;
+    // The owner itself, or, for a class without type parameters, the owner
+    // its ancestors extend, as Counter extends Map<string, number>.
+    const find = (x: ts.Type, depth: number): ts.Type[] | undefined => {
+      const r = x as ts.TypeReference;
+      if (r.target?.symbol === lib.ownerSym) return ch.getTypeArguments(r).slice(0, lib.ownerParams.length);
+      const declared = (r.target ?? x) as ts.InterfaceType;
+      if (depth > 8 || !(x.flags & ts.TypeFlags.Object) || !(declared.objectFlags & (ts.ObjectFlags.Class | ts.ObjectFlags.Interface))) return undefined;
+      if (declared.typeParameters?.length) return undefined;
+      for (const b of ch.getBaseTypes(declared)) {
+        const a = find(b, depth + 1);
+        if (a) return a;
+      }
+      return undefined;
+    };
+    const args = find(t, 0);
+    if (!args) throw new Unsupported(`${lib.name} inherited from a generic library type`, node);
+    return args;
   }
 
   // Math.max, JSON.parse: a member of a library object, not of an instance.
@@ -3316,6 +3813,7 @@ class FunctionTranslator {
 
   private useKnown(r: R, expected: ts.Type, seq: Seq): { value: C.Value; known: ts.Type[] } {
     const ch = this.checker;
+    refuseGetterAsField(ch, r.decl, expected);
     const A = ts.TypeFlags.Any;
     if (r.decl.some((m) => m.flags & A) && !(expected.flags & (A | ts.TypeFlags.Unknown))) {
       const tag = this.types.tagPart(expected);
@@ -3381,6 +3879,8 @@ class FunctionTranslator {
     while (ts.isPropertyAccessExpression(e)) {
       fields.unshift(e.name.text);
       const prop = this.checker.getSymbolAtLocation(e.name);
+      // A getter's value is no field's: nothing to snapshot.
+      if (prop && prop.flags & (ts.SymbolFlags.GetAccessor | ts.SymbolFlags.SetAccessor)) return undefined;
       if (!prop || !isClassReadonly(prop)) immutable = false;
       e = skipParens(e.expression);
     }
@@ -3446,6 +3946,104 @@ function classChain(ch: ts.TypeChecker, instance: ts.Type): ts.InterfaceType[] {
     out.push(target);
     t = ch.getBaseTypes(target)[0];
   }
+  return out;
+}
+
+// A class's fields in the order JavaScript defines them on an instance: the
+// root ancestor's first, and in each class its parameter properties, then
+// its field declarations.
+function fieldOrder(ch: ts.TypeChecker, instance: ts.Type): string[] {
+  const out: string[] = [];
+  for (const c of classChain(ch, instance).reverse()) {
+    const d = c.symbol.declarations?.find(ts.isClassDeclaration);
+    if (!d) continue;
+    const ctor = d.members.find(ts.isConstructorDeclaration);
+    for (const p of ctor?.parameters ?? [])
+      if (ts.isIdentifier(p.name) && ts.getCombinedModifierFlags(p) & ts.ModifierFlags.ParameterPropertyModifier && !out.includes(p.name.text)) out.push(p.name.text);
+    for (const m of d.members)
+      if (ts.isPropertyDeclaration(m) && !isStatic(m) && ts.isIdentifier(m.name) && !out.includes(m.name.text)) out.push(m.name.text);
+  }
+  return out;
+}
+
+// The key under which Cls%fields passes the i-th of [carried] to Cls%init.
+function initKey(carried: ts.Symbol[], i: number): string {
+  const name = carried[i].name;
+  return carried.findIndex((c) => c.name === name) === i ? `init%${name}` : `init%${name}%${i}`;
+}
+
+// A constructor's statements after its super(...) call.
+function ctorStatements(ctor: ts.ConstructorDeclaration): ts.Statement[] {
+  const stmts = [...(ctor.body?.statements ?? [])];
+  const first = stmts[0];
+  const call = first && ts.isExpressionStatement(first) ? skipParens(first.expression) : undefined;
+  if (call && ts.isCallExpression(call) && call.expression.kind === ts.SyntaxKind.SuperKeyword) stmts.shift();
+  return stmts;
+}
+
+// The index of the first of a constructor's statements that uses this other
+// than to read or write one of its fields, or -1. A function inside that
+// mentions this uses it too: it may run once the instance exists.
+function ctorSplit(ch: ts.TypeChecker, stmts: readonly ts.Statement[]): number {
+  const other = (n: ts.Node, nested: boolean): boolean => {
+    if (n.kind === ts.SyntaxKind.SuperKeyword) return true;
+    if (n.kind === ts.SyntaxKind.ThisKeyword) {
+      if (nested) return true;
+      const p = n.parent;
+      if (!ts.isPropertyAccessExpression(p) || p.expression !== n) return true;
+      const sym = ch.getSymbolAtLocation(p.name);
+      return !sym || !(sym.flags & ts.SymbolFlags.Property) || !!(sym.flags & ts.SymbolFlags.Method) || fromLibraryDecl(sym);
+    }
+    if (isFunctionNode(n) && !ts.isArrowFunction(n)) return false;  // its own this
+    const inner = nested || ts.isArrowFunction(n);
+    return !!ts.forEachChild(n, (c) => other(c, inner) || undefined);
+  };
+  return stmts.findIndex((s) => other(s, false));
+}
+
+// What a constructor's statements may not do: return; or, before the
+// instance exists, assign a field inside a try block or inside an
+// expression, where a local would need a cell. After it exists, a field the
+// statements before may leave unassigned cannot be assigned: the instance
+// is built with every field.
+function checkConstructor(ch: ts.TypeChecker, before: readonly ts.Statement[], after: readonly ts.Statement[], fields: ts.Symbol[]): void {
+  const visit = (n: ts.Node, inTry: boolean, phase: "before" | "after"): void => {
+    if (isFunctionNode(n)) return;
+    if (ts.isReturnStatement(n)) throw new Unsupported("return in a constructor", n);
+    const id = assignedIdentifier(n);
+    if (id && ts.isPropertyAccessExpression(id.parent) && id.parent.expression.kind === ts.SyntaxKind.ThisKeyword) {
+      const sym = ch.getSymbolAtLocation(id);
+      if (phase === "before" && sym && fields.includes(sym)) {
+        if (inTry) throw new Unsupported("a field assigned inside a try block in a constructor", n);
+        if (!isStatementPosition(n as ts.Expression)) throw new Unsupported("a field assigned inside an expression in a constructor", n);
+      }
+    }
+    ts.forEachChild(n, (c) => visit(c, inTry || ts.isTryStatement(n), phase));
+  };
+  before.forEach((s) => visit(s, false, "before"));
+  after.forEach((s) => visit(s, false, "after"));
+}
+
+// The constructor's parameters and locals that its statements [after] use.
+function carriedLocals(ch: ts.TypeChecker, after: readonly ts.Statement[], ctor: ts.ConstructorDeclaration): ts.Symbol[] {
+  const out: ts.Symbol[] = [];
+  const own = (d: ts.Node | undefined) => {
+    for (let n = d; n; n = n.parent) {
+      if (n === ctor) return true;
+      if (after.includes(n as ts.Statement)) return false;
+    }
+    return false;
+  };
+  const visit = (n: ts.Node): void => {
+    if (ts.isIdentifier(n)) {
+      const sym = ch.getSymbolAtLocation(n);
+      const d = sym?.valueDeclaration;
+      if (sym && d && (ts.isParameter(d) || ts.isVariableDeclaration(d)) && own(d) && !out.includes(sym)
+        && !(ts.isPropertyAccessExpression(n.parent) && n.parent.name === n)) out.push(sym);
+    }
+    ts.forEachChild(n, visit);
+  };
+  after.forEach(visit);
   return out;
 }
 
@@ -3524,9 +4122,32 @@ function cellsOf(node: FunctionNode | ts.Statement[], checker: ts.TypeChecker): 
 
 // --- syntax helpers ------------------------------------------------------------------
 
+// The construct signatures declared beside [d]: in every declaration of its
+// interface, or in its type literal, as declare var URLSearchParams: { new(...) }
+// has it.
+function constructSignatures(ch: ts.TypeChecker, d: ts.ConstructSignatureDeclaration): ts.ConstructSignatureDeclaration[] {
+  const owner = d.parent;
+  if (ts.isInterfaceDeclaration(owner)) {
+    const sym = ch.getSymbolAtLocation(owner.name);
+    return (sym?.declarations ?? [owner]).flatMap((x) => (ts.isInterfaceDeclaration(x) ? x.members.filter(ts.isConstructSignatureDeclaration) : []));
+  }
+  return ts.isTypeLiteralNode(owner) ? owner.members.filter(ts.isConstructSignatureDeclaration) : [d];
+}
+
+// Whether a member is declared in a library's declaration file, as Error's
+// message is.
+function fromLibraryDecl(sym: ts.Symbol): boolean {
+  return !!sym.declarations?.[0]?.getSourceFile().isDeclarationFile;
+}
+
+// A member's name, x or #x, or undefined for a computed one.
+function memberName(n: ts.PropertyName | undefined): string | undefined {
+  return n && (ts.isIdentifier(n) || ts.isPrivateIdentifier(n)) ? n.text : undefined;
+}
+
 function isFunctionNode(n: ts.Node): n is FunctionNode {
   return ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isArrowFunction(n) || ts.isMethodDeclaration(n)
-    || ts.isConstructorDeclaration(n);
+    || ts.isConstructorDeclaration(n) || ts.isGetAccessor(n) || ts.isSetAccessor(n);
 }
 
 function skipParens(e: ts.Expression): ts.Expression {
@@ -3585,6 +4206,8 @@ function assignedIdentifier(n: ts.Node): ts.Identifier | undefined {
     && (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken)) lhs = n.operand;
   if (!lhs) return undefined;
   const t = skipParens(lhs);
+  // this.f, which a constructor treats as a local until the instance exists.
+  if (ts.isPropertyAccessExpression(t) && t.expression.kind === ts.SyntaxKind.ThisKeyword) return t.name as ts.Identifier;
   return ts.isIdentifier(t) ? t : undefined;
 }
 

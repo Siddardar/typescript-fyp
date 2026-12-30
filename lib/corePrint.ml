@@ -106,6 +106,13 @@ and show_simple = function
       in
       let tag = match tok with Row.Anon -> [] | t -> [ "%tag: " ^ Row.show_token t ] in
       "{" ^ String.concat ", " (tag @ List.map init inits) ^ "}"
+  | NewWith (c, tys, args, inits) ->
+      let init i =
+        show_mode i.imode ^ Row.show_label i.ikey ^ ": " ^ show_ty i.ity ^ " = "
+        ^ show_value_atom i.ivalue
+      in
+      let targs = match tys with [] -> "" | ts -> " [" ^ String.concat ", " (List.map show_ty ts) ^ "]" in
+      c ^ targs ^ "(" ^ String.concat ", " (List.map show_value_atom args) ^ ") with {" ^ String.concat ", " (List.map init inits) ^ "}"
   | Read (v, k) -> show_value_atom v ^ "." ^ Row.show_label k
   | Write (v, k, w) -> show_value_atom v ^ "." ^ Row.show_label k ^ " := " ^ show_value_atom w
   | Cast (t, v) -> "<" ^ show_ty t ^ "> " ^ show_value_atom v
@@ -136,6 +143,12 @@ let show_decl = function
         (match ty with None -> "?" | Some t -> show_ty t)
         reason
         (if original = None then "" else "; runs its original code")
+  | Class c ->
+      let parent = match c.parent with None -> "" | Some (Program_class p | Library_class p) -> " extends " ^ p in
+      let list what = function [] -> "" | xs -> "; " ^ what ^ " " ^ String.concat ", " xs in
+      Printf.sprintf "-- %s:%d\nclass %s%s%s%s%s%s" c.csrc.file c.csrc.line c.cname parent (list "hidden" c.hidden) (list "getters" c.getters)
+        (list "setters" c.setters)
+        (if c.coriginal = None then "" else "; runs its original code")
   | Module m ->
       let import = function Of_file f -> f | Of_module m -> "\"" ^ m ^ "\"" in
       let ref_ = function

@@ -5,14 +5,16 @@
 //   - a top-level function: the function, by its core name;
 //   - a top-level variable functions use: its cell's contents, x.contents;
 //   - new C(...) of a program class: the class's constructor function;
-//   - C.m(...) and C.f of a class's static members: their function or cell;
+//   - C.m(...) and C.f of a class's static members: their function or cell,
+//     or, for a class skipped whole, the class's own;
+//   - any other use of a program class: the printed class;
 //   - E.A of an enum: the member's value;
 //   - a name imported from a module outside the program: that module's member.
 //
 // Each such name is written __tshl_ref_i, for the i-th reference; the
-// backend fills it in. Code that uses a program name any other way, such as
-// a class as a value or super, cannot run outside its class, and stays
-// skipped (NoOriginal).
+// backend fills it in. Code that needs its class, such as super in a
+// method, cannot run outside it, and stays skipped (NoOriginal). A class
+// skipped whole runs as its own original code, decorators and all.
 //
 // The code is trusted, as the skipped function's signature is: it is not
 // checked, but runs as it did in the original program.
@@ -32,7 +34,9 @@ class Rewriter {
   private refs: C.Ref[] = [];
   private keys = new Map<string, number>();
 
-  constructor(private ctx: Ctx, private self: boolean) {}
+  // [superCall]: code inside a constructor, which may call super(...).
+  // [whole]: a whole class, which may use what needs its class.
+  constructor(private ctx: Ctx, private self: boolean, private opts: { superCall?: boolean; whole?: boolean } = {}) {}
 
   // The i-th reference's placeholder.
   ref(r: C.Ref): string {
@@ -75,9 +79,11 @@ class Rewriter {
     const ch = this.ctx.checker;
     if (ts.isTypeNode(node) && !ts.isExpressionWithTypeArguments(node)) return;
     if (ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node) || ts.isTypeParameterDeclaration(node)) return;
-    if (node.kind === ts.SyntaxKind.SuperKeyword) throw new NoOriginal("it uses super, which needs its class");
-    if (ts.isPrivateIdentifier(node)) throw new NoOriginal("it uses a #private member, which needs its class");
-    if (ts.canHaveDecorators(node) && (ts.getDecorators(node)?.length ?? 0) > 0) throw new NoOriginal("it uses a decorator");
+    const superCall = node.kind === ts.SyntaxKind.SuperKeyword && ts.isCallExpression(node.parent) && node.parent.expression === node;
+    if (node.kind === ts.SyntaxKind.SuperKeyword && !this.opts.whole && !(superCall && this.opts.superCall))
+      throw new NoOriginal("it uses super, which needs its class");
+    if (ts.isPrivateIdentifier(node) && !this.opts.whole) throw new NoOriginal("it uses a #private member, which needs its class");
+    if (ts.canHaveDecorators(node) && (ts.getDecorators(node)?.length ?? 0) > 0 && !this.opts.whole) throw new NoOriginal("it uses a decorator");
 
     if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword && ts.isIdentifier(node.right)) {
       const cls = this.programClass(node.right);
@@ -121,6 +127,11 @@ class Rewriter {
         return;
       }
       const cls = this.programClass(node.expression);
+      if (cls && ts.isPropertyAccessExpression(node) && this.ctx.wholeSkipped.has(this.resolve(node.expression)!)) {
+        // A static member of a class skipped whole: the class's own.
+        this.replaceNode(node.expression, this.ref({ name: cls }));
+        return;
+      }
       if (cls && ts.isPropertyAccessExpression(node)) {
         const member = ch.getSymbolAtLocation(node.name);
         const cell = member && this.ctx.globalVars.get(member);
@@ -181,8 +192,8 @@ class Rewriter {
       if (!name) throw new NoOriginal(`it uses ${id.text}, which has no body`);
       return this.ref({ name });
     }
-    if (sym.flags & ts.SymbolFlags.Class && decl && ts.isSourceFile(decl.parent))
-      throw new NoOriginal(`it uses the class ${id.text} other than to construct it or reach a static member`);
+    if (sym.flags & ts.SymbolFlags.Class && decl && ts.isClassDeclaration(decl) && (ts.isSourceFile(decl.parent) || this.ctx.hoisted.has(decl)))
+      return this.ref({ name: this.ctx.globals.typeName(sym) });
     if (sym.flags & ts.SymbolFlags.Enum) return enumObject(ch, sym, id);
     if (sym.flags & ts.SymbolFlags.ValueModule) throw new NoOriginal(`it uses the module ${id.text} as a value`);
     if (decl && (ts.isVariableDeclaration(decl) || ts.isFunctionDeclaration(decl)) && this.topLevel(decl) && !this.ownTop.has(sym))
@@ -205,7 +216,7 @@ class Rewriter {
     const sym = this.resolve(id);
     if (!sym || !(sym.flags & ts.SymbolFlags.Class) || !this.inProgram(sym)) return undefined;
     const decl = sym.valueDeclaration;
-    if (!decl || !ts.isClassDeclaration(decl) || !ts.isSourceFile(decl.parent)) return undefined;
+    if (!decl || !ts.isClassDeclaration(decl) || !(ts.isSourceFile(decl.parent) || this.ctx.hoisted.has(decl))) return undefined;
     return this.ctx.globals.typeName(sym);
   }
 
@@ -250,13 +261,23 @@ class Rewriter {
   }
 }
 
-// TypeScript's own transpiler, on a function expression.
+// The program's decorator options, which the transpiler needs to compile a
+// decorated class as tsc would.
+let decoratorOptions: ts.CompilerOptions = {};
+export function setDecoratorOptions(o: ts.CompilerOptions): void {
+  decoratorOptions = { experimentalDecorators: o.experimentalDecorators, emitDecoratorMetadata: o.emitDecoratorMetadata };
+}
+
+// TypeScript's own transpiler, on an expression. Helpers it adds, as for
+// decorators, stay with the expression.
 function compile(text: string): string {
-  const out = ts.transpileModule(`(${text})`, {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+  const out = ts.transpileModule(`const __tshl_value = (${text});`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, ...decoratorOptions },
     reportDiagnostics: false,
-  }).outputText;
-  return out.trim().replace(/;$/, "");
+  }).outputText.trim();
+  const head = "const __tshl_value = ";
+  if (out.startsWith(head)) return out.slice(head.length).replace(/;$/, "");
+  return `(() => {\n${out}\nreturn __tshl_value;\n})()`;
 }
 
 function check(node: ts.Node): void {
@@ -282,7 +303,7 @@ export function originalFunction(ctx: Ctx, decl: ts.FunctionDeclaration): C.Orig
 
 // A method, instance or static: the core passes an instance method its
 // receiver first.
-export function originalMethod(ctx: Ctx, m: ts.MethodDeclaration): C.Original {
+export function originalMethod(ctx: Ctx, m: ts.MethodDeclaration | ts.AccessorDeclaration): C.Original {
   check(m);
   if (!m.body || !ts.isIdentifier(m.name)) throw new NoOriginal("it has no body or a computed name");
   const isStatic = !!(ts.getCombinedModifierFlags(m) & ts.ModifierFlags.Static);
@@ -292,36 +313,81 @@ export function originalMethod(ctx: Ctx, m: ts.MethodDeclaration): C.Original {
   m.parameters.forEach((p) => r.visit(p));
   const sf = m.getSourceFile();
   const isAsync = !!ts.getModifiers(m)?.some((x) => x.kind === ts.SyntaxKind.AsyncKeyword);
-  const head = `${isAsync ? "async " : ""}function${m.asteriskToken ? "*" : ""} ${m.name.text}`;
-  const rest = r.text(sf, m.typeParameters ? m.typeParameters.pos - 1 : m.parameters.pos - 1, m.getEnd());
+  const star = ts.isMethodDeclaration(m) && m.asteriskToken ? "*" : "";
+  const head = `${isAsync ? "async " : ""}function${star} ${m.name.text}`;
+  const tps = ts.isMethodDeclaration(m) ? m.typeParameters : undefined;
+  const rest = r.text(sf, tps ? tps.pos - 1 : m.parameters.pos - 1, m.getEnd());
   return r.result(compile(head + rest));
 }
 
 // A class's constructor function, Cls%new, from its fields and constructor:
 // they run as the original class's do, on an instance of a class holding only
-// them, which then gets what the core's instances have: the class's brand,
-// hidden as the core hides brands, and a slot for each method, calling the
-// method's function with the instance.
+// them, with the printed class's prototype, which then gets what the core's
+// instances have: the class's brand and a slot for each method, both hidden
+// as the core hides them. A parent in the program is its printed class,
+// whose constructor builds the parent's part.
 export function originalConstructor(ctx: Ctx, decl: ts.ClassDeclaration, cls: string, methods: string[]): C.Original {
   check(decl);
-  if (decl.heritageClauses?.some((h) => h.token === ts.SyntaxKind.ExtendsKeyword))
-    throw new NoOriginal("it extends another class, whose constructor it needs");
-  const r = new Rewriter(ctx, false);
+  const r = new Rewriter(ctx, false, { superCall: true });
+  const ext = decl.heritageClauses?.find((h) => h.token === ts.SyntaxKind.ExtendsKeyword)?.types[0];
+  if (ext) r.visit(ext.expression);
   const parts = decl.members.filter((m) => (ts.isPropertyDeclaration(m) && !isStatic(m)) || ts.isConstructorDeclaration(m));
   // Their modifiers stay: the transpiler reads them, as a parameter
   // property's makes it one.
   for (const m of parts) r.visit(m);
   const sf = decl.getSourceFile();
   const body = parts.map((m) => r.text(sf, m.getStart(), m.getEnd())).join("\n");
-  const token = r.ref({ token: cls });
-  const slots = methods.map((m) => `self[${JSON.stringify(m)}] = (...a) => ${r.ref({ name: `${cls}%${m}` })}(self, ...a);`).join("\n");
+  const heritage = ext ? ` extends ${r.textOf(ext.expression)}` : "";
   const name = decl.name?.text ?? "";
   return r.result(compile(`function (...args) {
-const self = new (class ${name} {\n${body}\n})(...args);
-Object.defineProperty(self, ${JSON.stringify(`is%${cls}`)}, { value: ${token}, enumerable: false });
-${slots}
+const self = Reflect.construct(class ${name}${heritage} {\n${body}\n}, args, ${r.ref({ name: cls })});
+${hide(r, cls, methods.map((m) => [m, `(...a) => ${r.ref({ name: `${cls}%${m}` })}(self, ...a)`]))}
 return self;
 }`));
+}
+
+// The statements giving [self] a class's brand and the method slots
+// [slots], hidden from enumeration.
+function hide(r: Rewriter, cls: string, slots: [string, string][]): string {
+  const def = (k: string, v: string) => `Object.defineProperty(self, ${JSON.stringify(k)}, { value: ${v}, writable: true, configurable: true });`;
+  return [def(`is%${cls}`, r.ref({ token: cls })), ...slots.map(([k, v]) => def(k, v))].join("\n");
+}
+
+// A class skipped whole, for a decorator or a member the translation cannot
+// type: its declaration, decorators and all, as a class expression.
+export function originalClass(ctx: Ctx, decl: ts.ClassDeclaration): C.Original {
+  check(decl);
+  if (!decl.name) throw new NoOriginal("it has no name");
+  const r = new Rewriter(ctx, false, { whole: true });
+  for (const h of decl.heritageClauses ?? []) h.types.forEach((t) => r.visit(t.expression));
+  for (const m of decl.members) r.visit(m);
+  for (const d of ts.getDecorators(decl) ?? []) r.visit(d);
+  stripModifiers(r, decl, (k) => k === ts.SyntaxKind.AbstractKeyword || k === ts.SyntaxKind.Decorator);
+  return r.result(compile(`() => {\n${r.textOf(decl)}\nreturn ${decl.name.text};\n}`) + "()");
+}
+
+// The constructor function, Cls%new, of a class skipped whole: new of the
+// class, then the core's brand and a slot for each method, calling the
+// method the class has.
+export function originalClassNew(ctx: Ctx, cls: string, methods: string[], getters: string[], setters: string[]): C.Original {
+  const r = new Rewriter(ctx, false);
+  const slots: [string, string][] = [
+    ...methods.map((m): [string, string] => [m, `(...a) => proto[${JSON.stringify(m)}].apply(self, a)`]),
+    ...getters.map((g): [string, string] => [`get%${g}`, `() => self[${JSON.stringify(g)}]`]),
+    ...setters.map((g): [string, string] => [`set%${g}`, `(v) => { self[${JSON.stringify(g)}] = v; }`]),
+  ];
+  return r.result(`(function (...args) {
+const self = new ${r.ref({ name: cls })}(...args);
+const proto = Object.getPrototypeOf(self);
+${hide(r, cls, slots)}
+return self;
+})`);
+}
+
+// A static method of a class skipped whole: the class's own.
+export function originalStatic(ctx: Ctx, cls: string, m: string): C.Original {
+  const r = new Rewriter(ctx, false);
+  return r.result(`((...a) => ${r.ref({ name: cls })}[${JSON.stringify(m)}](...a))`);
 }
 
 function isStatic(m: ts.ClassElement): boolean {
@@ -343,6 +409,11 @@ export function originalMain(ctx: Ctx, statements: ts.Statement[], defaults: Map
           if (sym && !ctx.globalVars.has(sym)) r.ownTop.add(sym);
         }
   for (const s of statements) {
+    if (ts.isClassDeclaration(s) && s.name && ctx.wholeSkipped.has(ch.getSymbolAtLocation(s.name)!)) {
+      // A class skipped whole is its own original code, printed apart.
+      r.replaceNode(s, "");
+      continue;
+    }
     if (ts.isClassDeclaration(s)) {
       // A class declaration is here for its static fields, which the
       // declaration initializes, in order, into their cells.

@@ -185,6 +185,26 @@ let () =
     (refused [ fn [] Top (Let ("t", New (Row.Tok "Dog", []), new_row [ ("is%Dog", Imm, tok "Dog", v "t") ])) ]);
   check "a row with a brand and its class's fields is accepted"
     (ok [ fn [] Top (Let ("t", New (Row.Tok "Dog", []), new_row [ ("is%Dog", Imm, tok "Dog", v "t"); ("breed", Mut, str, Str "lab") ])) ]);
+  (* NewWith: a row on the object a library constructor builds, as a class
+     extending Map builds its instances. *)
+  let map = And (anon, row [ field "is%Map" (tok "Map") ]) in
+  let counter = Pred { name = "Counter"; params = []; ty = And (And (anon, row [ field "is%Counter" (tok "Counter"); field ~mode:Mut "hits" float ]), map) } in
+  let ctor ?(host = Some (Construct "Map")) params = Prim { name = "Map.new"; tparams = []; params; rest = None; ret = map; host } in
+  let build ?(brand = Imm) ?(hits = true) ?(extra = []) args =
+    let inits =
+      ({ ikey = Row.Name "is%Counter"; imode = brand; ity = tok "Counter"; ivalue = v "t" }
+      :: (if hits then [ { ikey = Row.Name "hits"; imode = Mut; ity = float; ivalue = Num 0. } ] else []))
+      @ extra
+    in
+    fn [] (Pred ("Counter", [])) (Let ("t", New (Row.Tok "Counter", []), Let ("m", New (Row.Tok "Map", []), NewWith ("Map.new", [], args, inits))))
+  in
+  check "a class's fields on a library constructor's object make an instance of the class" (ok [ counter; ctor [ str ]; build [ Str "x" ] ]);
+  check "a brand added mutable is refused" (refused [ counter; ctor [ str ]; build ~brand:Mut [ Str "x" ] ]);
+  check "a row with a brand must be in its class, on a library object too" (refused [ counter; ctor [ str ]; build ~hits:false [ Str "x" ] ]);
+  check "the library constructor's arguments are checked" (refused [ counter; ctor [ str ]; build [ Num 1. ] ]);
+  check "only a library constructor's object may be extended" (refused [ counter; ctor ~host:(Some (Method "m")) [ str ]; build [ Str "x" ] ]);
+  check "a field the library object's type already has is not added"
+    (refused [ counter; ctor [ str ]; build ~extra:[ { ikey = Row.Name "is%Map"; imode = Imm; ity = tok "Map"; ivalue = v "m" } ] [ Str "x" ] ]);
   (* Let, Raise-TE, Raise-UE, Leto (App. C.5). *)
   let te_float = And (te, row ~closed:true [ pos 0 float ]) in
   check "Let passes a tracked exception on, so the result must admit it"

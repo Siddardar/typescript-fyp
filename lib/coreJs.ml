@@ -92,6 +92,11 @@ let foreign : (string, string) Hashtbl.t = Hashtbl.create 16
 let prims : (string, host option) Hashtbl.t = Hashtbl.create 64
 let prims_used : (string, unit) Hashtbl.t = Hashtbl.create 64
 
+(* The program's classes, by name, and those code outside the core can
+   construct or extend: an exported class, or one original code names. *)
+let classes : (string, cls) Hashtbl.t = Hashtbl.create 16
+let constructed : (string, unit) Hashtbl.t = Hashtbl.create 16
+
 let name_js x =
   match Hashtbl.find_opt foreign x with
   | Some e -> e
@@ -333,6 +338,21 @@ function __row(tag, fields) {
   }
   return o;
 }|} );
+    ( "__extend",
+      [],
+      {|// An instance of a class of the program, o: its fields, then its brands
+// and method slots, hidden from enumeration, as JavaScript keeps methods on
+// the class and off its instances.
+function __extend(o, fields, hidden) {
+  Object.assign(o, fields);
+  for (const k in hidden) Object.defineProperty(o, k, { value: hidden[k], writable: true, configurable: true });
+  return o;
+}|} );
+    ( "__inst",
+      [ "__extend" ],
+      {|function __inst(cls, fields, hidden) {
+  return __extend(Object.create(cls.prototype), fields, hidden);
+}|} );
     ( "__tok",
       [ "__row" ],
       {|// A token's value, the row with only that token: one object per token, as
@@ -486,6 +506,7 @@ and occurs f = function
   | Let (x, a, b) | Leto (x, a, b) -> x = f || occurs f a || occurs f b
   | LetRec (bs, b) -> List.exists (fun (g, _, l) -> g = f || occurs_lam f l) bs || occurs f b
   | New (_, inits) -> List.exists (fun i -> occurs_v f i.ivalue) inits
+  | NewWith (_, _, args, inits) -> List.exists (occurs_v f) args || List.exists (fun i -> occurs_v f i.ivalue) inits
   | Write (v, _, w) -> occurs_v f v || occurs_v f w
   | Match (v, arms) -> occurs_v f v || List.exists (fun (p, e) -> List.mem f (pattern_vars p) || occurs f e) arms
 
@@ -585,6 +606,9 @@ let count_uses (l : lam) =
         List.iter (fun (_, _, l) -> lam l) bs;
         e k b
     | New (_, inits) -> List.iter (fun i -> v k i.ivalue) inits
+    | NewWith (_, _, args, inits) ->
+        List.iter (v k) args;
+        List.iter (fun i -> v k i.ivalue) inits
     | Write (x, _, w) ->
         v k x;
         v k w
@@ -716,7 +740,7 @@ let plan (top : lam) =
     | Let (x, a, b) | Leto (x, a, b) ->
         (match a with
         | Val (Var y) | TApp (Var y, _) | Cast (_, Var y) when String.length x > 0 && x.[0] = '%' -> Hashtbl.replace stands_for x y
-        | New _ -> Hashtbl.replace built x ()
+        | New _ | NewWith _ -> Hashtbl.replace built x ()
         | _ -> ());
         walk fn block tg false a;
         if x <> "_" then bind fn block tail x;
@@ -738,6 +762,9 @@ let plan (top : lam) =
         value fn f;
         List.iter (value fn) args
     | New (_, inits) -> List.iter (fun i -> value fn i.ivalue) inits
+    | NewWith (_, _, args, inits) ->
+        List.iter (value fn) args;
+        List.iter (fun i -> value fn i.ivalue) inits
     | Write (v, _, w) ->
         value fn v;
         value fn w
@@ -753,6 +780,7 @@ let plan (top : lam) =
     | Let (_, a, b) | Leto (_, a, b) -> names_e (names_e acc a) b
     | LetRec (bs, b) -> names_e (List.fold_left (fun acc (_, _, l) -> names_e acc l.body) acc bs) b
     | New (_, inits) -> List.fold_left (fun acc i -> names_v acc i.ivalue) acc inits
+    | NewWith (_, _, args, inits) -> List.fold_left (fun acc i -> names_v acc i.ivalue) (List.fold_left names_v acc args) inits
     | Write (v, _, w) -> names_v (names_v acc v) w
     | Match (v, arms) -> List.fold_left (fun acc (_, e) -> names_e acc e) (names_v acc v) arms
   in
@@ -919,6 +947,7 @@ let rec bound_once e =
   | Let (x, a, b) | Leto (x, a, b) -> once x && bound_once a && bound_once b
   | LetRec (bs, b) -> List.for_all (fun (f, _, l) -> once f && v (Lam l)) bs && bound_once b
   | New (_, inits) -> List.for_all (fun i -> v i.ivalue) inits
+  | NewWith (_, _, args, inits) -> List.for_all v args && List.for_all (fun i -> v i.ivalue) inits
   | Write (x, _, w) -> v x && v w
   | Match (x, arms) -> v x && List.for_all (fun (p, b) -> List.for_all once (pattern_vars p) && bound_once b) arms
 
@@ -933,6 +962,7 @@ let evars e =
   | Val x | TApp (x, _) | Read (x, _) | Raise x | RaiseTE x | Cast (_, x) -> v x
   | App (f, args) | AppSpread (f, args) -> v f @ List.concat_map v args
   | New (tok, inits) -> List.concat_map (fun i -> v i.ivalue) (row_order tok inits)
+  | NewWith (_, _, args, inits) -> List.concat_map v args @ List.concat_map (fun i -> v i.ivalue) inits
   | Write (x, _, w) -> v x @ v w
   | _ -> []
 
@@ -1143,22 +1173,61 @@ and dest_of d j =
   | Drop -> (if j.s.[0] = '{' then "(" ^ j.s ^ ")" else j.s) ^ ";\n"
 
 (* An expression a single JavaScript expression prints: no statements. *)
-and is_exp = function Val _ | TApp _ | Read _ | New _ | App _ | AppSpread _ -> true | _ -> false
+and is_exp = function Val _ | TApp _ | Read _ | New _ | NewWith _ | App _ | AppSpread _ -> true | _ -> false
 
 and exp ~drop e =
   match e with
   | Val v | TApp (v, _) -> value v
   | Read (v, k) -> field_of (value v) k
   | New (tok, inits) -> row tok inits
+  | NewWith (c, _, args, inits) ->
+      (* The library constructor builds the object, with the class's
+         prototype when it is an instance of one; the fields follow. *)
+      let g =
+        match Hashtbl.find_opt prims c with
+        | Some (Some (Construct k)) -> global_path [ k ]
+        | _ -> invalid_arg ("CoreJs: " ^ c ^ " is not a library constructor")
+      in
+      let args = List.map (fun a -> wrap 2 (value a)) args in
+      let cls = instance_of inits in
+      let base =
+        match cls with
+        | Some cl -> "Reflect.construct(" ^ wrap 2 g ^ ", [" ^ String.concat ", " args ^ "], " ^ name_js cl.cname ^ ")"
+        | None -> "new " ^ wrap 20 g ^ "(" ^ String.concat ", " args ^ ")"
+      in
+      let hide i = is_brand i.ikey || match (cls, i.ikey) with Some cl, Row.Name k -> List.mem k cl.hidden | _ -> false in
+      let obj is = "{ " ^ String.concat ", " (List.map (fun i -> prop_key i.ikey ^ ": " ^ wrap 2 (value i.ivalue)) is) ^ " }" in
+      let hidden, fields = List.partition hide inits in
+      atom ("__extend(" ^ base ^ ", " ^ (if fields = [] then "{}" else obj fields) ^ ", " ^ (if hidden = [] then "{}" else obj hidden) ^ ")")
   | App (f, args) -> (
-      let args = List.map value args in
-      let inline =
+      (* A call of a getter's or setter's slot, read just before, prints as
+         the property, which the instance's class reaches through the slot. *)
+      let slot =
         match resolve f with
-        | Var p when Hashtbl.mem prims p && not (Hashtbl.mem foreign p) ->
-            JsPrims.inline ~global:global_path ~drop p (Hashtbl.find prims p) args
+        | Var t -> (
+            match List.find_opt (fun (y, _, _) -> y = t) !pending with
+            | Some (_, j, Read (_, Row.Name k)) -> (
+                match accessor_slot k with
+                | Some (kind, x) ->
+                    let suffix = "[" ^ js_string k ^ "]" in
+                    let n = String.length j.s and m = String.length suffix in
+                    if n > m && String.sub j.s (n - m) m = suffix then Some (atom (String.sub j.s 0 (n - m)), kind, x) else None
+                | None -> None)
+            | _ -> None)
         | _ -> None
       in
-      match inline with Some j -> j | None -> call (value f) args)
+      let args = List.map value args in
+      match (slot, args) with
+      | Some (o, `Get, x), [] -> dot o x
+      | Some (o, `Set, x), [ a ] when drop -> { s = (dot o x).s ^ " = " ^ wrap 2 a; p = 2 }
+      | _ -> (
+          let inline =
+            match resolve f with
+            | Var p when Hashtbl.mem prims p && not (Hashtbl.mem foreign p) ->
+                JsPrims.inline ~global:global_path ~drop p (Hashtbl.find prims p) args
+            | _ -> None
+          in
+          match inline with Some j -> j | None -> call (value f) args))
   | AppSpread (f, args) ->
       let n = List.length args in
       let f = value f in
@@ -1183,6 +1252,8 @@ and boolean_valued v =
 and expr d e =
   match e with
   | App (Var g, args) when d = Ret && List.mem_assoc g !targets -> jump (List.assoc g !targets) args
+  (* A constant or a name bound and never used: nothing to print. *)
+  | Let (x, Val (Undefined | Null | Num _ | Str _ | Bool _ | Var _), b) when count uses x = 0 && count binds x = 1 -> expr d b
   | Let (j, Val (Lam l), m) when d = Ret && is_join j l m ->
       let pre = flush () in
       let t = target `Join j l "break" in
@@ -1313,8 +1384,23 @@ and expr d e =
       let pre, j = render_with ~keep:false (evars e) (fun () -> exp ~drop:(d = Drop) e) in
       pre ^ dest_of d j
 
+(* A getter's or setter's slot key, get%x or set%x. *)
+and accessor_slot k =
+  let n = String.length k in
+  if n > 4 && String.sub k 0 4 = "get%" then Some (`Get, String.sub k 4 (n - 4))
+  else if n > 4 && String.sub k 0 4 = "set%" then Some (`Set, String.sub k 4 (n - 4))
+  else None
+
+(* The class a row is an instance of: of the classes of the program whose
+   brands it carries, the one below all the others. *)
+and instance_of inits =
+  let cs = List.filter_map (fun i -> match i.ikey with Row.Name k when is_brand i.ikey -> Hashtbl.find_opt classes (String.sub k 3 (String.length k - 3)) | _ -> None) inits in
+  let rec ancestors c = c.cname :: (match c.parent with Some (Program_class p) -> (match Hashtbl.find_opt classes p with Some pc -> ancestors pc | None -> [ p ]) | _ -> []) in
+  List.find_opt (fun c -> let a = ancestors c in List.for_all (fun d -> List.mem d.cname a) cs) cs
+
 (* A tuple, a row tagged Array with only positional keys, is an array; a row
-   with no token and no brand, an object literal. *)
+   with no token and no brand, an object literal; a row with the brand of a
+   class of the program, an instance of its printed class. *)
 and row tok inits =
   if is_tuple tok inits then atom ("[" ^ String.concat ", " (List.map (fun i -> wrap 2 (value i.ivalue)) (row_order tok inits)) ^ "]")
   else if inits = [] && tok <> Row.Anon then
@@ -1323,6 +1409,12 @@ and row tok inits =
   else if tok = Row.Anon && not (List.exists (fun i -> is_brand i.ikey) inits) then
     if inits = [] then atom "{}"
     else atom ("{ " ^ String.concat ", " (List.map (fun i -> prop_key i.ikey ^ ": " ^ wrap 2 (value i.ivalue)) inits) ^ " }")
+  else if tok = Row.Anon && instance_of inits <> None then
+    let c = Option.get (instance_of inits) in
+    let hide i = is_brand i.ikey || match i.ikey with Row.Name k -> List.mem k c.hidden | _ -> false in
+    let obj is = "{ " ^ String.concat ", " (List.map (fun i -> prop_key i.ikey ^ ": " ^ wrap 2 (value i.ivalue)) is) ^ " }" in
+    let hidden, fields = List.partition hide inits in
+    atom ("__inst(" ^ name_js c.cname ^ ", " ^ (if fields = [] then "{}" else obj fields) ^ ", " ^ obj hidden ^ ")")
   else
     let tag = match tok with Row.Anon -> "\"\"" | Row.Tok c -> js_string c in
     let field i = "[" ^ key_js i.ikey ^ ", " ^ wrap 2 (value i.ivalue) ^ "]" in
@@ -1416,11 +1508,14 @@ and names_expr acc = function
   | Let (_, a, b) | Leto (_, a, b) -> names_expr (names_expr acc a) b
   | LetRec (bs, b) -> names_expr (List.fold_left (fun acc (_, _, l) -> names_expr acc l.body) acc bs) b
   | New (_, inits) -> List.fold_left (fun acc i -> names_value acc i.ivalue) acc inits
+  | NewWith (c, _, args, inits) -> List.fold_left (fun acc i -> names_value acc i.ivalue) (List.fold_left names_value (c :: acc) args) inits
   | Write (v, _, w) -> names_value (names_value acc v) w
   | Match (v, arms) -> List.fold_left (fun acc (_, e) -> names_expr acc e) (names_value acc v) arms
 
 let decl_names = function
   | Fun { lam = l; _ } -> names_expr [] l.body
+  | Class { coriginal = Some o; _ } -> List.filter_map (function Core_name n -> Some n | _ -> None) o.refs
+  | Class { parent = Some (Program_class p); _ } -> [ p ]
   | Skipped { original = Some o; _ } -> List.filter_map (function Core_name n -> Some n | _ -> None) o.refs
   | _ -> []
 
@@ -1499,6 +1594,9 @@ let program_names (all : program) =
           bs;
         e b
     | New (_, inits) -> List.iter (fun i -> v i.ivalue) inits
+    | NewWith (_, _, args, inits) ->
+        List.iter v args;
+        List.iter (fun i -> v i.ivalue) inits
     | Write (x, _, w) ->
         v x;
         v w
@@ -1517,6 +1615,7 @@ let program_names (all : program) =
           lam l
       | Global { name; _ } | Skipped { name; _ } | Prim { name; _ } -> add name
       | Pred { name; _ } -> add ("%is." ^ name)
+      | Class c -> add c.cname
       | Module _ -> ())
     all;
   List.rev !acc
@@ -1542,6 +1641,11 @@ let reset instrument (all : program) =
   Hashtbl.reset instr_preds;
   Hashtbl.reset foreign;
   Hashtbl.reset externals;
+  Hashtbl.reset classes;
+  List.iter (function Class c -> Hashtbl.replace classes c.cname c | _ -> ()) all;
+  Hashtbl.reset constructed;
+  let named (o : original) = List.iter (function Core_name n when Hashtbl.mem classes n -> Hashtbl.replace constructed n () | _ -> ()) o.refs in
+  List.iter (function Skipped { original = Some o; _ } | Class { coriginal = Some o; _ } -> named o | _ -> ()) all;
   checker_bodies := [];
   fresh_n := 0;
   next_n := 0;
@@ -1549,10 +1653,60 @@ let reset instrument (all : program) =
   instr_rets := [];
   List.iter (function Pred { name; params; ty } -> Hashtbl.replace instr_preds name (params, ty) | _ -> ()) all
 
+(* A class of the program. Its instances are built by its %new function,
+   with its prototype, so instanceof and printing work as for tsc's output.
+   When [exported], or named by original code, code outside the core can
+   also build one with new, or extend it, and reach its static members. A
+   class skipped whole is its original code. *)
+let class_js (all : program) ~exported c =
+  let name = name_js c.cname in
+  let parent =
+    match c.parent with
+    | Some (Program_class p) -> " extends " ^ name_js p
+    | Some (Library_class p) -> " extends " ^ (global_path [ p ]).s
+    | None -> ""
+  in
+  let members =
+    if not (exported || Hashtbl.mem constructed c.cname) then []
+    else
+      let prefix = c.cname ^ "%static%" in
+      let n = String.length prefix in
+      let statics =
+        List.filter_map
+          (fun d ->
+            let dn = decl_name d in
+            if String.length dn > n && String.sub dn 0 n = prefix then
+              let m = js_string (String.sub dn n (String.length dn - n)) in
+              match d with
+              | Fun _ | Skipped _ -> Some ("  static [" ^ m ^ "](...a) { return " ^ name_js dn ^ "(...a); }\n")
+              | Global _ ->
+                  Some
+                    ("  static get [" ^ m ^ "]() { return " ^ name_js dn ^ ".contents; }\n  static set [" ^ m ^ "](x) { " ^ name_js dn
+                   ^ ".contents = x; }\n")
+              | _ -> None
+            else None)
+          all
+      in
+      let has_new = List.exists (fun d -> decl_name d = c.cname ^ "%new" && match d with Fun _ | Skipped _ -> true | _ -> false) all in
+      let ctor =
+        if has_new then
+          "  constructor(...a) {\n    const o = " ^ name_js (c.cname ^ "%new") ^ "(...a);\n    Object.setPrototypeOf(o, new.target.prototype);\n    return o;\n  }\n"
+        else "  constructor() { throw new TypeError(" ^ js_string ("cannot construct " ^ c.cname) ^ "); }\n"
+      in
+      ctor :: statics
+  in
+  (* Its getters and setters, through the instance's slots. *)
+  let accessors =
+    List.map (fun x -> "  get " ^ x ^ "() { return this[" ^ js_string ("get%" ^ x) ^ "](); }\n") c.getters
+    @ List.map (fun x -> "  set " ^ x ^ "(v) { this[" ^ js_string ("set%" ^ x) ^ "](v); }\n") c.setters
+  in
+  let members = members @ accessors in
+  "\nclass " ^ name ^ parent ^ " {" ^ (if members = [] then "}\n" else "\n" ^ String.concat "" members ^ "}\n")
+
 (* The declarations [own] of a module, and the primitives, tests, and checks
    their code uses. [live] are cells an ES module exports, backed by a
    variable the export names, so an importer sees each write. *)
-let module_body (all : program) (own : decl list) live =
+let module_body ?(exported = []) (all : program) (own : decl list) live =
   let b = Buffer.create 4096 in
   let printed = Hashtbl.create 64 in
   List.iter
@@ -1572,6 +1726,8 @@ let module_body (all : program) (own : decl list) live =
             Buffer.add_string b ("\n" ^ fun_decl (mangle name) l)
         | Skipped { name; original = Some o; _ } -> Buffer.add_string b ("const " ^ mangle name ^ " = " ^ original_js o ^ ";\n")
         | Skipped { name; _ } -> Buffer.add_string b ("const " ^ mangle name ^ " = __skipped(" ^ js_string name ^ ");\n")
+        | Class ({ coriginal = Some o; _ } as c) -> Buffer.add_string b ("\nconst " ^ mangle c.cname ^ " = " ^ original_js o ^ ";\n")
+        | Class c -> Buffer.add_string b (class_js all ~exported:(List.mem c.cname exported) c)
         | Pred _ | Prim _ | Module _ -> ()
       end)
     own;
@@ -1646,36 +1802,6 @@ let relative ~from ~target =
   let path = String.concat "/" (ups @ b) in
   if ups = [] then "./" ^ path else path
 
-(* A wrapper class for an exported class, for code outside the program: new
-   runs the class's constructor function, instanceof tests its brand, and
-   its static members reach the class's static functions and cells. *)
-let class_shim (all : program) ename cls =
-  let prefix = cls ^ "%static%" in
-  let n = String.length prefix in
-  let statics =
-    List.filter_map
-      (fun d ->
-        let name = decl_name d in
-        if String.length name > n && String.sub name 0 n = prefix then
-          let m = js_string (String.sub name n (String.length name - n)) in
-          match d with
-          | Fun _ | Skipped _ -> Some ("  static [" ^ m ^ "](...a) { return " ^ name_js name ^ "(...a); }\n")
-          | Global _ ->
-              Some
-                ("  static get [" ^ m ^ "]() { return " ^ name_js name ^ ".contents; }\n  static set [" ^ m ^ "](x) { " ^ name_js name
-               ^ ".contents = x; }\n")
-          | _ -> None
-        else None)
-      all
-  in
-  let has_new = List.exists (fun d -> decl_name d = cls ^ "%new" && match d with Fun _ | Skipped _ -> true | _ -> false) all in
-  let ctor =
-    if has_new then "  constructor(...a) { return " ^ name_js (cls ^ "%new") ^ "(...a); }\n"
-    else "  constructor() { throw new TypeError(" ^ js_string ("cannot construct " ^ ename) ^ "); }\n"
-  in
-  let base = match String.index_opt cls '%' with Some i -> String.sub cls 0 i | None -> cls in
-  "class " ^ base ^ " {\n" ^ ctor ^ "  static [Symbol.hasInstance](v) { return " ^ test "v" (brand cls) ^ "; }\n" ^ String.concat "" statics ^ "}"
-
 let enum_object members =
   let field (k, v) =
     match v with
@@ -1691,6 +1817,7 @@ let modules ?instrument (p : program) =
   List.iter
     (function
       | (Global { name; src; _ } | Fun { name; src; _ } | Skipped { name; src; _ }) -> Hashtbl.replace module_of name src.file
+      | Class c -> Hashtbl.replace module_of c.cname c.csrc.file
       | _ -> ())
     p;
   let by_file = Hashtbl.create 16 in
@@ -1701,7 +1828,7 @@ let modules ?instrument (p : program) =
       format := m.format;
       let own =
         List.filter
-          (function Global { src; _ } | Fun { src; _ } | Skipped { src; _ } -> src.file = m.file | _ -> false)
+          (function Global { src; _ } | Fun { src; _ } | Skipped { src; _ } -> src.file = m.file | Class c -> c.csrc.file = m.file | _ -> false)
           p
       in
       (* The program modules it loads: its imports in source order, then any
@@ -1711,7 +1838,7 @@ let modules ?instrument (p : program) =
           (fun e ->
             match e.what with
             | Is_value (Core_name n) | Is_cell n -> [ n ]
-            | Is_class c -> List.filter_map (fun d -> let n = decl_name d in if String.length n > String.length c && String.sub n 0 (String.length c + 1) = c ^ "%" then Some n else None) p
+            | Is_class c -> [ c ]
             | _ -> [])
           m.exports
       in
@@ -1770,20 +1897,20 @@ let modules ?instrument (p : program) =
         ^ String.concat ", "
             (List.filter_map
                (function
-                 | Global { name; _ } | Fun { name; _ } | Skipped { name; _ } ->
+                 | Global { name; _ } | Fun { name; _ } | Skipped { name; _ } | Class { cname = name; _ } ->
                      Some ("get " ^ mangle name ^ "() { return " ^ mangle name ^ "; }")
                  | _ -> None)
                own)
         ^ " }"
       in
       let live = if m.format = Esm then List.filter_map (fun e -> match e.what with Is_cell c when elsewhere c = None -> Some c | _ -> None) m.exports else [] in
-      let body = module_body p own live in
+      let exported = List.filter_map (fun e -> match e.what with Is_class c -> Some c | _ -> None) m.exports in
+      let body = module_body ~exported p own live in
       let shims =
         String.concat ""
           (List.map
              (fun e ->
                match e.what with
-               | Is_class c -> "const __class_" ^ mangle c ^ " = " ^ class_shim p e.ename c ^ ";\n"
                | Is_enum ms -> "const __enum_" ^ e.ename ^ " = " ^ enum_object ms ^ ";\n"
                | _ -> "")
              m.exports)
@@ -1793,7 +1920,7 @@ let modules ?instrument (p : program) =
         match e.what with
         | Is_value r -> ref_js r
         | Is_cell c -> name_js c ^ ".contents"
-        | Is_class c -> "__class_" ^ mangle c
+        | Is_class c -> name_js c
         | Is_enum _ -> "__enum_" ^ e.ename
       in
       let main = match m.main with Some n -> "\n" ^ mangle n ^ "();\n" | None -> "" in
@@ -1819,7 +1946,7 @@ let modules ?instrument (p : program) =
                        match e.what with
                        | Is_value (Core_name n) when elsewhere n = None -> mangle n
                        | Is_cell c when List.mem c live -> "__live_" ^ mangle c
-                       | Is_class c -> "__class_" ^ mangle c
+                       | Is_class c when elsewhere c = None -> mangle c
                        | Is_enum _ -> "__enum_" ^ e.ename
                        | _ -> "__export" ^ string_of_int i
                      in

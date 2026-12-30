@@ -185,7 +185,16 @@ export class Types {
     const name = this.globals.typeName(declared.symbol);
     const fields: C.Field[] = [brand(name)];
     for (const m of classMembers(decl)) {
-      const prop = ch.getPropertyOfType(declared, m.name);
+      if (m.accessor) {
+        // A getter or setter: a slot holding a function, as a method is.
+        const prop = propertyOf(ch, declared, m.accessor.prop);
+        if (!prop) continue;
+        const t = this.ty(ch.getTypeOfSymbol(prop));
+        const ty: C.Ty = m.accessor.kind === "get" ? { t: "arrow", params: [], ret: t } : { t: "arrow", params: [t], ret: C.undefinedTy };
+        fields.push({ key: C.name(m.name), mode: "imm", ty });
+        continue;
+      }
+      const prop = propertyOf(ch, declared, m.name);
       if (!prop) continue;
       fields.push({ key: C.name(m.name), mode: m.method || m.readonly ? "imm" : "mut", ty: this.ty(ch.getTypeOfSymbol(prop)) });
     }
@@ -450,8 +459,18 @@ export function brand(name: string): C.Field {
 
 // The members of a class that its instances carry: fields, including
 // parameter properties, and methods. Static members belong to the class.
-export function classMembers(decl: ts.ClassDeclaration): { name: string; method: boolean; readonly: boolean; node: ts.Node }[] {
-  const out: { name: string; method: boolean; readonly: boolean; node: ts.Node }[] = [];
+// The property of [t] named [name]. tsc keys a #private member by an
+// internal name, so it is found by the name it is written with.
+export function propertyOf(ch: ts.TypeChecker, t: ts.Type, name: string): ts.Symbol | undefined {
+  return name.startsWith("#") ? ch.getPropertiesOfType(t).find((p) => p.name === name) : ch.getPropertyOfType(t, name);
+}
+
+// A class's instance members: fields, methods, and for a getter or setter of
+// x, the slot get%x or set%x holding it, a method of the instance.
+export interface ClassMember { name: string; method: boolean; readonly: boolean; node: ts.Node; accessor?: { kind: "get" | "set"; prop: string } }
+
+export function classMembers(decl: ts.ClassDeclaration): ClassMember[] {
+  const out: ClassMember[] = [];
   const isStatic = (n: ts.Node) => !!(ts.getCombinedModifierFlags(n as ts.Declaration) & ts.ModifierFlags.Static);
   const isReadonlyDecl = (n: ts.Node) => !!(ts.getCombinedModifierFlags(n as ts.Declaration) & ts.ModifierFlags.Readonly);
   for (const m of decl.members) {
@@ -462,13 +481,14 @@ export function classMembers(decl: ts.ClassDeclaration): { name: string; method:
       continue;
     }
     if (isStatic(m)) continue;
-    if (!m.name || !(ts.isIdentifier(m.name) || ts.isStringLiteral(m.name))) {
-      if (m.name && ts.isPrivateIdentifier(m.name)) throw new Unsupported("a #private member", m);
-      continue;
-    }
+    // A #private member is a field or method under its name, #x.
+    if (!m.name || !(ts.isIdentifier(m.name) || ts.isStringLiteral(m.name) || ts.isPrivateIdentifier(m.name))) continue;
     if (ts.isPropertyDeclaration(m)) out.push({ name: m.name.text, method: false, readonly: isReadonlyDecl(m), node: m });
     else if (ts.isMethodDeclaration(m)) out.push({ name: m.name.text, method: true, readonly: true, node: m });
-    else if (ts.isGetAccessor(m) || ts.isSetAccessor(m)) throw new Unsupported("getter or setter", m);
+    else if ((ts.isGetAccessor(m) || ts.isSetAccessor(m)) && (ts.isIdentifier(m.name) || ts.isPrivateIdentifier(m.name))) {
+      const kind = ts.isGetAccessor(m) ? "get" : "set";
+      out.push({ name: `${kind}%${m.name.text}`, method: true, readonly: true, node: m, accessor: { kind, prop: m.name.text } });
+    } else if (ts.isGetAccessor(m) || ts.isSetAccessor(m)) throw new Unsupported("getter or setter with a computed name", m);
     else if (ts.isIndexSignatureDeclaration(m)) throw new Unsupported("index signature", m);
   }
   return out;

@@ -45,6 +45,8 @@ export type Expr =
   | { e: "let"; x: string; rhs: Expr; body: Expr }
   | { e: "letrec"; binds: { x: string; ty: Ty; lam: Lam }[]; body: Expr }
   | { e: "new"; tok: string; fields: Init[] }
+  // The object a library constructor primitive builds, with fields added.
+  | { e: "newWith"; prim: string; targs?: Ty[]; args: Value[]; fields: Init[] }
   | { e: "read"; v: Value; key: Key }
   | { e: "write"; v: Value; key: Key; rhs: Value }
   | { e: "match"; v: Value; arms: { p: Pattern; body: Expr }[] }
@@ -78,7 +80,24 @@ export type Decl =
   | { d: "global"; name: string; ty: Ty; src: Src }
   | { d: "fun"; name: string; lam: Lam; src: Src }
   | { d: "skipped"; name: string; ty?: Ty; reason: string; src: Src; original?: Original }
+  | Class
   | Module;
+
+// A class of the program. In the core its instances are rows its %new
+// function builds; a backend uses this to give them a class of their own.
+// hidden: the keys of its instances that are not data, such as method slots,
+// which a backend hides from enumeration. getters and setters: the
+// properties it reads and writes through functions.
+export interface Class {
+  d: "class";
+  name: string;  // its token's name, as its brand field is%name carries
+  parent?: { class: string } | { library: string };
+  hidden?: string[];
+  getters?: string[];
+  setters?: string[];
+  src: Src;
+  original?: Original;  // a class skipped whole: its own code, as a class expression
+}
 
 // A skipped function's source, as JavaScript, as tsc compiles it: a function
 // expression. Each name it uses from the rest of the program is written

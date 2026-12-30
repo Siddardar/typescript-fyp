@@ -69,6 +69,11 @@ and expr =
   | Let of string * expr * expr
   | LetRec of (string * ty * lam) list * expr
   | New of Row.token * init list  (* row construction *)
+  | NewWith of string * ty list * value list * init list
+      (* NewWith (c, ts, args, inits): the object the library constructor
+         primitive c, at ts, builds from args, with inits added to it. It
+         is new, so nothing else holds it: a class extending a library
+         class, such as Map, builds its instances so *)
   | Read of value * Row.label
   | Write of value * Row.label * value
   | Match of value * (pattern * expr) list
@@ -119,8 +124,31 @@ type decl =
       (* a function the translation could not handle. Its body still runs,
          as [original], so it is trusted to respect [ty]; [None] when even
          its signature could not be translated *)
+  | Class of cls
+      (* a class of the program: no meaning in the core, where its instances
+         are rows its %new function builds, but what a backend needs to give
+         them a class of their own *)
   | Module of modul
       (* a source file: what a backend needs to write it as its own module *)
+
+(* A class: its name, which its token and brand field (is%name) carry; its
+   parent; the keys of its instances that are not data, method slots among
+   them, which a backend hides from enumeration, as JavaScript keeps methods
+   off its instances; and the properties it reads and writes through
+   functions, its getters and setters. A class the translation skipped whole
+   runs as its original code, [coriginal], a class expression; its %new
+   function builds its instances with new. *)
+and cls = {
+  cname : string;
+  parent : parent option;
+  hidden : string list;
+  getters : string list;
+  setters : string list;
+  csrc : src;
+  coriginal : original option;
+}
+
+and parent = Program_class of string | Library_class of string  (* a class of the program; a global class, as Construct names it *)
 
 (* A skipped function's source, as JavaScript, as tsc compiles it: a function
    expression. Each name it uses from the rest of the program is written
@@ -168,6 +196,7 @@ type program = decl list
 
 let decl_name = function
   | Pred { name; _ } | Prim { name; _ } | Global { name; _ } | Fun { name; _ } | Skipped { name; _ } -> name
+  | Class c -> "class%" ^ c.cname
   | Module m -> "module%" ^ m.file
 
 let modules (p : program) = List.filter_map (function Module m -> Some m | _ -> None) p
