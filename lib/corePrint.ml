@@ -3,13 +3,13 @@
 
 open Core
 
-let show_base = function Ty.Number -> "Float" | Ty.String -> "Str" | Ty.Boolean -> "Bool"
+let show_base = function Number -> "Float" | String -> "Str" | Boolean -> "Bool"
 let show_mode = function Imm -> "" | Mut -> "mut " | Ro -> "ro "
 
 let show_lit = function
-  | Ty.LStr s -> Printf.sprintf "%S" s
-  | Ty.LNum n -> Printf.sprintf "%g" n
-  | Ty.LBool b -> string_of_bool b
+  | LStr s -> Printf.sprintf "%S" s
+  | LNum n -> Printf.sprintf "%g" n
+  | LBool b -> string_of_bool b
 
 let rec show_ty = function
   | Arrow _ as t -> show_arrow t

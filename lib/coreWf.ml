@@ -23,7 +23,7 @@ module S = Set.Make (String)
 module M = Map.Make (String)
 
 let well_keyed keys =
-  Row.well_keyed { Row.tag = Row.Anon; kind = Row.Open; fields = List.map (fun k -> (k, ())) keys }
+  Row.well_keyed keys
 
 let check (p : program) : string list =
   let errors = ref [] in

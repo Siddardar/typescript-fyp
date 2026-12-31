@@ -14,13 +14,7 @@
 #                                  side (frontend/test/run without files)
 #   ./tshl.sh test-frontend        the front end's golden and differential tests
 #
-# The semester 1 checker, which has its own parser and is no longer developed:
-#   ./tshl.sh check file.ts        type-check a file
-#   ./tshl.sh -s "let x = 1;"      type-check a string
-#   ./tshl.sh parse file.ts        print the parsed AST
-#   ./tshl.sh bench                run the benchmark comparison
-#
-# Everything but check, parse, and bench needs the front end built once:
+# The front end needs to be built once:
 #   (cd frontend && npm install && npm run build)
 #
 # Any other argument is passed straight through to the binary.
@@ -32,8 +26,6 @@ bin="$root/_build/default/bin/main.exe"
 
 case "$1" in
   '')         exec "$bin" ;;
-  -s)         shift; exec "$bin" check-string "$@" ;;
-  bench)      exec sh "$root/_refs/ts/testing/run.sh" ;;
   translate)  shift
               json=$(node "$root/frontend/dist/main.js" "$@") || exit $?
               printf '%s\n' "$json" | exec "$bin" core - ;;
@@ -45,8 +37,6 @@ case "$1" in
   diff)       shift; exec sh "$root/frontend/test/diff.sh" "$@" ;;
   test-frontend)
               exec sh "$root/frontend/test/run.sh" ;;
-  check|check-string|parse|parse-string)
-              exec "$bin" "$@" ;;
   *.ts|*.tsx|*.json)
               # Nothing is written unless the checker accepts the program.
               json=$(node "$root/frontend/dist/main.js" "$1") || exit $?

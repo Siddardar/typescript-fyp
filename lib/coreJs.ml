@@ -174,12 +174,12 @@ let rec test s t =
   match t with
   | Top | TVar _ | Forall _ -> "true"
   | Bot -> "false"
-  | Base Ty.Number -> "typeof " ^ s ^ " === \"number\""
-  | Base Ty.String -> "typeof " ^ s ^ " === \"string\""
-  | Base Ty.Boolean -> "typeof " ^ s ^ " === \"boolean\""
-  | Lit (Ty.LStr x) -> s ^ " === " ^ js_string x
-  | Lit (Ty.LNum n) -> s ^ " === " ^ (if n < 0. then "(" ^ js_number n ^ ")" else js_number n)
-  | Lit (Ty.LBool b) -> s ^ " === " ^ string_of_bool b
+  | Base Number -> "typeof " ^ s ^ " === \"number\""
+  | Base String -> "typeof " ^ s ^ " === \"string\""
+  | Base Boolean -> "typeof " ^ s ^ " === \"boolean\""
+  | Lit (LStr x) -> s ^ " === " ^ js_string x
+  | Lit (LNum n) -> s ^ " === " ^ (if n < 0. then "(" ^ js_number n ^ ")" else js_number n)
+  | Lit (LBool b) -> s ^ " === " ^ string_of_bool b
   | Token (Row.Tok "Null") -> s ^ " === null"
   | Token (Row.Tok "Undefined") -> s ^ " === undefined"
   | Token (Row.Tok "Array") -> "Array.isArray(" ^ s ^ ")"
@@ -1344,7 +1344,7 @@ and expr d e =
       let pre = flush () in
       let check = cast_check t v in
       pre ^ check ^ (match d with Drop -> "" | _ -> dest_of d (value v))
-  | Match (v, [ (PType (Lit (Ty.LBool true)), a); (PWild, b) ]) ->
+  | Match (v, [ (PType (Lit (LBool true)), a); (PWild, b) ]) ->
       (* An if: the test prints the value once, so it may take it in. *)
       let pre, cond =
         render_with ~keep:false (evars (Val v)) (fun () ->

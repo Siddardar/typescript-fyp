@@ -19,14 +19,21 @@
 
 (* --- types (Fig. 3) ------------------------------------------------------- *)
 
+(* JavaScript's primitive types, and their literals. *)
+type base = String | Number | Boolean
+type lit = LStr of string | LNum of float | LBool of bool
+
+(* Every literal has exactly one base type. *)
+let base_of_lit = function LStr _ -> String | LNum _ -> Number | LBool _ -> Boolean
+
 (* A field is immutable, mutable, or a read-only view of a mutable one. *)
 type mode = Imm | Mut | Ro
 
 type ty =
   | Top
   | Bot
-  | Base of Ty.base  (* Number is the paper's Float: JavaScript has one number type *)
-  | Lit of Ty.lit
+  | Base of base  (* Number is the paper's Float: JavaScript has one number type *)
+  | Lit of lit
   | Token of Row.token  (* rows carrying this token; Tok "Null" is null *)
   | Row of { kind : Row.kind; fields : field list }
   | Arrow of ty list * ty

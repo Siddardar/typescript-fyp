@@ -16,10 +16,10 @@ let check name cond =
 
 (* --- types ----------------------------------------------------------------- *)
 
-let str = Base Ty.String
-let float = Base Ty.Number
-let lit s = Lit (Ty.LStr s)
-let num n = Lit (Ty.LNum n)
+let str = Base String
+let float = Base Number
+let lit s = Lit (LStr s)
+let num n = Lit (LNum n)
 let tok c = Token (Row.Tok c)
 let anon = Token Row.Anon
 let te = Token te_token

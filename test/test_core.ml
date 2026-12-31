@@ -211,7 +211,7 @@ let () =
    that keeps the order of every effect; operators keep their precedence. *)
 let () =
   let open Core in
-  let fl = Base Ty.Number in
+  let fl = Base Core.Number in
   let prim name n = Prim { name; tparams = []; params = List.init n (fun _ -> fl); rest = None; ret = fl; host = None } in
   let fn body = [ prim "num.add" 2; prim "num.mul" 2; prim "num.sub" 2; Fun { name = "f"; lam = { tparams = []; params = [ ("a", fl); ("b", fl) ]; ret = fl; body; rest = false }; src = { file = "a"; line = 1 } } ] in
   let app p args = App (Var p, args) in
@@ -239,23 +239,23 @@ let () =
 let () =
   let open Core in
   let prog body = [ Fun { name = "f"; lam = { tparams = []; params = []; ret = Top; body; rest = false }; src = { file = "a"; line = 1 } } ] in
-  let fl = Base Ty.Number in
+  let fl = Base Core.Number in
   let lam params body = { tparams = []; params; ret = Top; body; rest = false } in
   (* let rec loop = fun (i) -> match lt(i) with true -> loop(i) | _ -> undefined in loop(0) *)
-  let loop_body = Match (Var "i", [ (PType (Lit (Ty.LBool true)), App (Var "loop", [ Var "i" ])); (PWild, Val Undefined) ]) in
+  let loop_body = Match (Var "i", [ (PType (Lit (Core.LBool true)), App (Var "loop", [ Var "i" ])); (PWild, Val Undefined) ]) in
   let loop = LetRec ([ ("loop", Arrow ([ fl ], Top), lam [ ("i", fl) ] loop_body) ], App (Var "loop", [ Num 0. ])) in
   let js = CoreJs.program (prog loop) in
   check "a loop called once in tail position is a while loop" (contains js "let i = 0;\n  while (i === true) {");
   check "a loop is not a function" (not (contains js "loop("));
   (* The same, continuing from inside an if: the pass ends there anyway. *)
-  let inner = Match (Var "j", [ (PType (Lit (Ty.LBool true)), App (Var "loop", [ Var "i" ])); (PWild, Val Undefined) ]) in
-  let body = Match (Var "i", [ (PType (Lit (Ty.LBool true)), inner); (PWild, Val Undefined) ]) in
+  let inner = Match (Var "j", [ (PType (Lit (Core.LBool true)), App (Var "loop", [ Var "i" ])); (PWild, Val Undefined) ]) in
+  let body = Match (Var "i", [ (PType (Lit (Core.LBool true)), inner); (PWild, Val Undefined) ]) in
   let js = CoreJs.program (prog (LetRec ([ ("loop", Arrow ([ fl ], Top), lam [ ("i", fl) ] body) ], App (Var "loop", [ Num 0. ])))) in
   check "a loop's call of itself at the end of its body is not printed"
     (contains js "while (i === true) {\n    if (!(j === true)) {\n      return undefined;\n    }\n  }");
   (* let rec loop = fun (i) -> let k = fun () -> g() in match i with true -> loop(i) | _ -> k() in loop(0):
      the call of loop is inside k's block, so it continues the loop. *)
-  let body = Let ("k", Val (Lam (lam [] (App (Var "g", [])))), Match (Var "i", [ (PType (Lit (Ty.LBool true)), App (Var "loop", [ Var "i" ])); (PWild, App (Var "k", [])) ])) in
+  let body = Let ("k", Val (Lam (lam [] (App (Var "g", [])))), Match (Var "i", [ (PType (Lit (Core.LBool true)), App (Var "loop", [ Var "i" ])); (PWild, App (Var "k", [])) ])) in
   let js = CoreJs.program (prog (LetRec ([ ("loop", Arrow ([ fl ], Top), lam [ ("i", fl) ] body) ], App (Var "loop", [ Num 0. ])))) in
   check "a loop's call of itself inside a block continues it" (contains js "if (i === true) {\n      continue;\n    }\n    return g();");
   let js = CoreJs.program (prog (LetRec ([ ("loop", Arrow ([ fl ], Top), lam [ ("i", fl) ] loop_body) ], Val (Var "loop")))) in
@@ -268,7 +268,7 @@ let () =
   in
   check "a function calling itself other than last is a function" (contains js "loop(i)" && not (contains js "while"));
   (* let j = fun (x) -> x in match p with true -> j(1) | _ -> j(2) *)
-  let join = Let ("j", Val (Lam (lam [ ("x", fl) ] (Val (Var "x")))), Match (Var "p", [ (PType (Lit (Ty.LBool true)), App (Var "j", [ Num 1. ])); (PWild, App (Var "j", [ Num 2. ])) ])) in
+  let join = Let ("j", Val (Lam (lam [ ("x", fl) ] (Val (Var "x")))), Match (Var "p", [ (PType (Lit (Core.LBool true)), App (Var "j", [ Num 1. ])); (PWild, App (Var "j", [ Num 2. ])) ])) in
   let js = CoreJs.program (prog join) in
   check "a join point's call sets its parameter, and its body follows"
     (contains js "  let x;\n  if (p === true) {\n    x = 1;\n  } else {\n    x = 2;\n  }\n  return x;");
@@ -276,7 +276,7 @@ let () =
      the call j(1) is inside k's block, so it breaks out of j's. *)
   let join =
     Let ("j", Val (Lam (lam [ ("x", fl) ] (Val (Var "x")))),
-      Let ("k", Val (Lam (lam [] (App (Var "j", [ Num 3. ])))), Match (Var "p", [ (PType (Lit (Ty.LBool true)), App (Var "j", [ Num 1. ])); (PWild, App (Var "k", [])) ])))
+      Let ("k", Val (Lam (lam [] (App (Var "j", [ Num 3. ])))), Match (Var "p", [ (PType (Lit (Core.LBool true)), App (Var "j", [ Num 1. ])); (PWild, App (Var "k", [])) ])))
   in
   let js = CoreJs.program (prog join) in
   check "a join point's call from inside another block breaks out of its block"
@@ -290,7 +290,7 @@ let () =
   let prim name = Prim { name; tparams = []; params = [ fl; fl ]; rest = None; ret = fl; host = None } in
   let fn params body = [ prim "num.add"; prim "num.lt"; Fun { name = "f"; lam = lam (List.map (fun x -> (x, fl)) params) body; src = { file = "a"; line = 1 } } ] in
   let app p args = App (Var p, args) in
-  let if_ c a b = Let ("%c", c, Match (Var "%c", [ (PType (Lit (Ty.LBool true)), a); (PWild, b) ])) in
+  let if_ c a b = Let ("%c", c, Match (Var "%c", [ (PType (Lit (Core.LBool true)), a); (PWild, b) ])) in
   let sum =
     Let ("s", Val (Num 0.), Let ("i", Val (Num 0.),
       Let ("after", Val (Lam (lam [ ("s%1", fl); ("i%1", fl) ] (Val (Var "s%1")))),

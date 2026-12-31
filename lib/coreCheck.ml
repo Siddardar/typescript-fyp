@@ -230,9 +230,9 @@ let rec value ctx env v : binding =
       | Some b -> b
       | None when List.mem x ctx.untyped -> fail "uses %s, which the translation skipped without a signature" x
       | None -> fail "unbound variable %s" x)
-  | Num n -> { ty = Lit (Ty.LNum n); rest = None }
-  | Str s -> { ty = Lit (Ty.LStr s); rest = None }
-  | Bool b -> { ty = Lit (Ty.LBool b); rest = None }
+  | Num n -> { ty = Lit (LNum n); rest = None }
+  | Str s -> { ty = Lit (LStr s); rest = None }
+  | Bool b -> { ty = Lit (LBool b); rest = None }
   | Null -> { ty = null_ty; rest = None }
   | Undefined -> { ty = undefined_ty; rest = None }
   | Lam l -> { ty = lam ctx env l; rest = None }

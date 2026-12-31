@@ -1,8 +1,8 @@
 (* Emptiness and subtyping over the core's types
 
-   The emptiness test of main_named Remark 4.3, over Core.ty directly: the
-   same procedure as empty.ml (disjunctive normal form, then a test per
-   disjunct), extended with what the core's types add:
+   The emptiness test of main_named Remark 4.3, over Core.ty directly:
+   disjunctive normal form, then a test per disjunct, extended with what the
+   core's types add:
 
    - tokens, separate from rows: a row type says nothing about the tag, and
      tok(C) is every row tagged C (Defn. 4.1). null and undefined are the
@@ -77,10 +77,39 @@ let conj ts =
   | [] -> Top
   | t :: rest -> List.fold_left (fun acc u -> And (acc, u)) t rest
 
+(* --- primitives and labels --------------------------------------------- *)
+
+type prim = PBase of base | PLit of lit
+
+(* A literal inhabits exactly one base type, so intersecting a base with a
+   literal keeps the literal when they agree and is empty otherwise. *)
+let inter_prim a b =
+  match (a, b) with
+  | PBase x, PBase y -> if x = y then Some a else None
+  | PBase x, PLit l | PLit l, PBase x -> if base_of_lit l = x then Some (PLit l) else None
+  | PLit l, PLit m -> if l = m then Some a else None
+
+(* Is the positive primitive constraint entirely covered by the negatives? *)
+let prim_covered p negs =
+  match p with
+  | PLit l -> List.exists (function PLit m -> m = l | PBase b -> b = base_of_lit l) negs
+  | PBase b ->
+      List.exists (fun n -> n = PBase b) negs
+      (* boolean has exactly two values, so removing both empties it; string
+         and number are infinite, so removing literals never does *)
+      || (b = Boolean && List.mem (PLit (LBool true)) negs && List.mem (PLit (LBool false)) negs)
+
+(* Two labels conflict when either answers the other: x@0 collides with both
+   a bare x and a bare 0. *)
+let label_conflict a b = Row.answers a b || Row.answers b a
+
+(* When two labels conflict, the composite is the more informative spelling. *)
+let merge_label a b = match (a, b) with Row.Composite _, _ -> a | _, Row.Composite _ -> b | _ -> a
+
 (* --- disjunctive normal form ---------------------------------------------- *)
 
 type atom =
-  | APrim of Empty.prim
+  | APrim of prim
   | ATok of Row.token
   | ARow of Row.kind * field list
   | AArrow of ty list * ty
@@ -93,8 +122,8 @@ let top_disjunct = { pos = []; neg = [] }
 let product xs ys = List.concat_map (fun a -> List.map (fun b -> { pos = a.pos @ b.pos; neg = a.neg @ b.neg }) ys) xs
 
 let atom_of = function
-  | Base b -> APrim (Empty.PBase b)
-  | Lit l -> APrim (Empty.PLit l)
+  | Base b -> APrim (PBase b)
+  | Lit l -> APrim (PLit l)
   | Token t -> ATok t
   | Row { kind; fields } -> ARow (kind, fields)
   | Arrow (ps, r) -> AArrow (ps, r)
@@ -173,14 +202,14 @@ let slot_minus s (f : field) =
 type row_c = { closed : bool; present : (Row.label * slot) list; absent : Row.label list }
 
 let open_c = { closed = false; present = []; absent = [] }
-let find_slot l present = List.find_map (fun (l', s) -> if Empty.label_conflict l' l then Some s else None) present
+let find_slot l present = List.find_map (fun (l', s) -> if label_conflict l' l then Some s else None) present
 
 let set_slot c l s =
-  let matching, rest = List.partition (fun (l', _) -> Empty.label_conflict l' l) c.present in
-  let label = match matching with (l', _) :: _ -> Empty.merge_label l' l | [] -> l in
+  let matching, rest = List.partition (fun (l', _) -> label_conflict l' l) c.present in
+  let label = match matching with (l', _) :: _ -> merge_label l' l | [] -> l in
   { c with present = (label, s) :: rest }
 
-let lacks fields label = not (List.exists (fun (f : field) -> Empty.label_conflict f.key label) fields)
+let lacks fields label = not (List.exists (fun (f : field) -> label_conflict f.key label) fields)
 let phantom = function Row.Name k -> String.length k > 0 && k.[0] = '%' | _ -> false
 
 let inter_row c (kind, fields) =
@@ -237,10 +266,10 @@ and disjunct_empty ctx d =
 
 and prims_empty pos neg =
   match
-    List.fold_left (fun acc p -> Option.bind acc (fun a -> Empty.inter_prim a p)) (Some (List.hd pos)) (List.tl pos)
+    List.fold_left (fun acc p -> Option.bind acc (fun a -> inter_prim a p)) (Some (List.hd pos)) (List.tl pos)
   with
   | None -> true
-  | Some p -> Empty.prim_covered p neg
+  | Some p -> prim_covered p neg
 
 and rows_empty ctx pos neg =
   let toks = List.sort_uniq compare (List.filter_map (function ATok t -> Some t | _ -> None) pos) in
@@ -278,9 +307,9 @@ and locs_empty ctx l =
 
 and row_c_empty ctx c =
   List.exists (fun (_, s) -> slot_empty ctx s) c.present
-  || List.exists (fun a -> List.exists (fun (l, _) -> Empty.label_conflict l a) c.present) c.absent
+  || List.exists (fun a -> List.exists (fun (l, _) -> label_conflict l a) c.present) c.absent
 
-(* c minus the negative rows, as in empty.ml: a value is outside a row type n
+(* c minus the negative rows: a value is outside a row type n
    when some field of n is missing from it, or its contents are outside n's
    constraint there. *)
 and row_diff_empty ctx c negs =
@@ -291,7 +320,7 @@ and row_diff_empty ctx c negs =
     | (kind, fields) :: rest ->
         let n_closed = kind = Row.Closed in
         let present_labels = List.map fst c.present in
-        let c_lacks l = not (List.exists (fun l' -> Empty.label_conflict l' l) present_labels) in
+        let c_lacks l = not (List.exists (fun l' -> label_conflict l' l) present_labels) in
         let covers_nothing =
           (n_closed && not c.closed)
           || (c.closed && List.exists (fun (f : field) -> (not (phantom f.key)) && c_lacks f.key) fields)

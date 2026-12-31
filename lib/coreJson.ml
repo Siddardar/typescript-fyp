@@ -62,16 +62,16 @@ let mode j =
 
 let base j =
   match string j with
-  | "Float" -> Ty.Number
-  | "Str" -> Ty.String
-  | "Bool" -> Ty.Boolean
+  | "Float" -> Number
+  | "Str" -> String
+  | "Bool" -> Boolean
   | b -> fail "unknown base type %S" b
 
 let lit j =
   match (field_opt "str" j, field_opt "num" j, field_opt "bool" j) with
-  | Some s, None, None -> Ty.LStr (string s)
-  | None, Some n, None -> Ty.LNum (number n)
-  | None, None, Some b -> Ty.LBool (bool b)
+  | Some s, None, None -> LStr (string s)
+  | None, Some n, None -> LNum (number n)
+  | None, None, Some b -> LBool (bool b)
   | _ -> fail "a literal type needs exactly one of str, num, bool"
 
 let rec ty j =

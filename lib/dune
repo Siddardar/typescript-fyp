@@ -1,5 +1,3 @@
 (library
  (name ts_hoare_logic)
  (libraries yojson))
-
-(ocamllex lexer)

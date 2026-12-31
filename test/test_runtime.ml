@@ -12,10 +12,10 @@
 open Ts_hoare_logic
 open Core
 
-let str = Base Ty.String
-let float = Base Ty.Number
-let lit s = Lit (Ty.LStr s)
-let num n = Lit (Ty.LNum n)
+let str = Base String
+let float = Base Number
+let lit s = Lit (LStr s)
+let num n = Lit (LNum n)
 let tok c = Token (Row.Tok c)
 let anon = Token Row.Anon
 let te = Token te_token
@@ -31,7 +31,7 @@ let values =
     ("1", num 1.);
     ("\"a\"", lit "a");
     ("\"\"", lit "");
-    ("true", Lit (Ty.LBool true));
+    ("true", Lit (LBool true));
     ("null", null_ty);
     ("undefined", undefined_ty);
     ("__row(\"\", [[\"a\", 1]])", And (anon, row ~closed:true [ field "a" (num 1.) ]));
@@ -55,7 +55,7 @@ let values =
 (* The discriminant types to test them against. *)
 let types =
   [
-    Top; Bot; str; float; Base Ty.Boolean; lit "a"; num 1.; Lit (Ty.LBool true);
+    Top; Bot; str; float; Base Boolean; lit "a"; num 1.; Lit (LBool true);
     null_ty; undefined_ty; Not (Or (null_ty, undefined_ty)); anon; tok "Array"; Token ue_token; te; tok "Nil";
     row [];
     And (row [], Not undefined_ty);
