@@ -237,7 +237,9 @@ let rec is_empty ctx t =
     r
   end
 
-and sub ctx a b = is_empty ctx (conj [ a; Not b ])
+(* Reflexivity avoids repeatedly unfolding identical recursive records,
+   including their method types, while comparing mutable fields. *)
+and sub ctx a b = a = b || is_empty ctx (conj [ a; Not b ])
 and equiv ctx a b = sub ctx a b && sub ctx b a
 
 and disjunct_empty ctx d =

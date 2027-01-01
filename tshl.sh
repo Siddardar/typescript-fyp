@@ -33,7 +33,8 @@ case "$1" in
   js|run)     cmd=$1; shift
               json=$(node "$root/frontend/dist/main.js" "$@") || exit $?
               if [ "$cmd" = js ]; then printf '%s\n' "$json" | exec "$bin" js -; fi
-              printf '%s\n' "$json" | "$bin" js - | exec node - ;;
+              js=$(printf '%s\n' "$json" | "$bin" js -) || exit $?
+    printf '%s\n' "$js" | exec node - ;;
   diff)       shift; exec sh "$root/frontend/test/diff.sh" "$@" ;;
   test-frontend)
               exec sh "$root/frontend/test/run.sh" ;;

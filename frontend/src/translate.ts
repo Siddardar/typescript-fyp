@@ -256,7 +256,8 @@ export function translateProgram(program: ts.Program, report: Report, emit: Emit
     for (const c of hoisted) if (c.getSourceFile() === file) funs.push(...translateClass(ctx, c));
     for (const s of file.statements) {
       if (ts.isFunctionDeclaration(s)) {
-        funs.push(translateFunction(ctx, s));
+        // Overload signatures and ambient declarations have no runtime body.
+        if (s.body) funs.push(translateFunction(ctx, s));
       } else if (ts.isClassDeclaration(s)) {
         funs.push(...translateClass(ctx, s));
         // Its static fields are initialized when the declaration runs. A
@@ -530,9 +531,6 @@ function isStatic(m: ts.ClassElement): boolean {
 function translateFunction(ctx: Ctx, decl: ts.FunctionDeclaration): C.Decl {
   const file = decl.getSourceFile();
   const src = { file: ctx.report.file(file.fileName), line: lineOf(decl) };
-  if (!decl.body) {
-    return { d: "skipped", name: "%anonymous", reason: "function without a body", src };
-  }
   const name = ctx.globals.declare(decl, decl.name?.text ?? `default%${stem(file.fileName)}`, file.fileName);
   ctx.originals.set(name, () => originalFunction(ctx, decl));
   try {
@@ -578,7 +576,7 @@ function translateClass(ctx: Ctx, decl: ts.ClassDeclaration): C.Decl[] {
   const ch = ctx.checker;
   const file = decl.getSourceFile();
   const src = (n: ts.Node) => ({ file: ctx.report.file(file.fileName), line: lineOf(n) });
-  if (!decl.name) return [{ d: "skipped", name: "%anonymous", reason: "class without a name", src: src(decl) }];
+  if (!decl.name) return [{ d: "skipped", name: ctx.globals.declare(decl, "%anonymous", decl.getSourceFile().fileName), reason: "class without a name", src: src(decl) }];
   const sym = ch.getSymbolAtLocation(decl.name)!;
   const whole = ctx.wholeSkipped.get(sym);
   if (whole !== undefined) return skippedClass(ctx, decl, whole);
@@ -923,6 +921,17 @@ class FunctionTranslator {
       const sig = this.checker.getSignatureFromDeclaration(node);
       if (!sig) throw new Unsupported("function without a signature", node);
       this.retTs = this.checker.getReturnTypeOfSignature(sig);
+      // A contextually typed literal may be constructed with immutable
+      // fields. Its widened inferred type would promise writable fields.
+      if ((ts.isArrowFunction(node) || ts.isFunctionExpression(node)) && !node.type) {
+        const last = ts.isBlock(node.body) ? node.body.statements.at(-1) : node.body;
+        const result = last && (ts.isReturnStatement(last) ? last.expression : ts.isExpression(last) ? last : undefined);
+        const literal = result && skipParens(result);
+        if (literal && ts.isObjectLiteralExpression(literal) && this.checker.getContextualType(literal)) {
+          const built = this.constructionType(literal);
+          if (this.checker.isTypeAssignableTo(this.retTs, built)) this.retTs = built;
+        }
+      }
     }
     this.retTy = this.inClass(() => this.types.ty(this.retTs));
     this.resultTy = this.retTy;
@@ -955,7 +964,15 @@ class FunctionTranslator {
       throw new Unsupported("an async function", node);
     if (!ts.isConstructorDeclaration(node) && node.asteriskToken) throw new Unsupported("a generator", node);
     if (!this.method && !this.thisBinding && !this.staticThis && usesThis(node)) throw new Unsupported("this outside a class method", node);
+    // A contextually typed arrow can introduce binders without writing <T>.
+    // With no value parameters tsc may put them on the contextual signature only.
     const tparams = [...(this.method?.classTparams ?? []), ...(node.typeParameters?.map((p) => p.name.text) ?? [])];
+    if (!node.typeParameters && (ts.isArrowFunction(node) || ts.isFunctionExpression(node))) {
+      const signature = this.checker.getSignatureFromDeclaration(node);
+      const contextual = this.checker.getContextualType(node)?.getCallSignatures();
+      const inferred = signature?.typeParameters ?? (contextual?.length === 1 ? contextual[0].typeParameters : undefined);
+      if (inferred) tparams.push(...inferred.map((p) => p.symbol.name));
+    }
     const params: { x: string; ty: C.Ty }[] = [];
     if (this.method) {
       const x = this.fresh.local("this");
@@ -2477,12 +2494,15 @@ class FunctionTranslator {
   // as tsc does. A number could be NaN, which no literal type names, so then
   // the test calls the trusted primitive prim.truthy, and tsc's narrowing in
   // each branch becomes casts at the uses that need it.
+  private needsTruthyPrimitive(t: ts.Type): boolean {
+    const F = ts.TypeFlags;
+    return members(t).some((m) => !!(m.flags & (F.Any | F.Unknown | F.TypeParameter | F.BigIntLike | F.ESSymbolLike | F.Number)));
+  }
+
   private truthy(e: ts.Expression, t: ts.Type, env: Env, onTrue: Cont, onFalse: Cont, value?: R): C.Expr {
     const ch = this.checker;
     const F = ts.TypeFlags;
-    const ms = members(t);
-    const unknownish = F.Any | F.Unknown | F.TypeParameter | F.BigIntLike | F.ESSymbolLike;
-    if (ms.every((m) => !(m.flags & unknownish) && !(m.flags & F.Number && !(m.flags & F.NumberLiteral)))) {
+    if (!this.needsTruthyPrimitive(t)) {
       const falsyTs = [ch.getFalseType(), ch.getStringLiteralType(""), ch.getNumberLiteralType(0), ch.getNullType(), ch.getUndefinedType()];
       const pattern = C.or([{ t: "lit", bool: false }, { t: "lit", str: "" }, { t: "lit", num: 0 }, C.nullTy, C.undefinedTy]);
       const split = (m: ts.Type): [ts.Type[], ts.Type[]] => {
@@ -2728,7 +2748,9 @@ class FunctionTranslator {
     const declared = ch.getTypeOfSymbol(sym);
     const here = ch.getTypeAtLocation(node);
     const local = env.locals.get(sym);
-    if (local?.cell) return this.readPath(node, local.core, [C.contents], this.localTypes(sym), declared, here, env, seq);
+    // A captured cell may have been declared without an initializer in
+    // the enclosing function. Its original domain travels in the environment.
+    if (local?.cell) return this.readPath(node, local.core, [C.contents], local.known, declared, here, env, seq);
     if (local) return this.known(node, C.v(local.core), local.known, declared, here, "local");
     if (ts.isIdentifier(node) && node.text === "undefined" && isLibSymbol(sym)) return { v: C.undef, decl: [ch.getUndefinedType()] };
     const target = sym.flags & ts.SymbolFlags.Alias ? ch.getAliasedSymbol(sym) : sym;
@@ -2745,6 +2767,7 @@ class FunctionTranslator {
       return r;
     }
     if (target.flags & ts.SymbolFlags.ValueModule) throw new Unsupported("a module used as a value", node);
+    if (target.flags & ts.SymbolFlags.Class) throw new Unsupported("class used as a value", node);
     const fn = this.ctx.globals.of(target.valueDeclaration);
     if (fn) return { v: C.v(fn), decl: [ch.getTypeOfSymbol(target)] };
     if (fromLibrary(target)) throw new Unsupported(`the library value ${target.name} used as a value`, node);
@@ -3036,8 +3059,10 @@ class FunctionTranslator {
   private receiver(ro: R, f: string, seq: Seq): { value: C.Value; presence: boolean } {
     let value = ro.v;
     let view = ro.decl;
-    if (ro.narrow && view.some((m) => !isObjectish(m))) {
-      value = this.cast(ro, seq);
+    const tag = ro.narrow && view.some((m) => !propertyOf(this.checker, m, f))
+      ? this.types.discriminant(view, ro.narrow) : undefined;
+    if (ro.narrow && (tag || view.some((m) => !isObjectish(m)))) {
+      value = this.cast(ro, seq, tag);
       view = members(ro.narrow);
     } else if (ro.entry && ro.entry.how === "pending") {
       ro.entry.how = "no cast needed";
@@ -3060,6 +3085,13 @@ class FunctionTranslator {
     const callee = skipParens(e.expression);
     const sig = ch.getResolvedSignature(e);
     if (!sig) throw new Unsupported("call without a signature", e);
+    // In a context expecting a polymorphic return value, tsc may choose
+    // its future binders as type arguments of a call executed *now*.
+    // Moving the call under a lambda would change its evaluation time.
+    const expected = ch.getContextualType(e)?.getCallSignatures();
+    const future = expected?.length === 1 && expected[0].typeParameters;
+    if (future && ch.getTypeArgumentsForResolvedSignature(sig)?.some((t) => future.includes(t as ts.TypeParameter)))
+      throw new Unsupported("call instantiated with a result type parameter", e);
     const retTs = ch.getReturnTypeOfSignature(sig);
     if (e.arguments.some((a) => ts.isSpreadElement(a))) throw new Unsupported("spread argument", e);
 
@@ -3075,7 +3107,8 @@ class FunctionTranslator {
       // undefined, which tsc's type for x still has.
       const recvTs0 = ch.getTypeAtLocation(recvExpr);
       const recvTs = ts.isOptionalChain(callee) ? ch.getNonNullableType(recvTs0) : recvTs0;
-      const prim = this.isString(recvTs) ? STRING_METHODS[m] : this.isNumber(recvTs) ? NUMBER_METHODS[m] : undefined;
+      const methods = this.isString(recvTs) ? STRING_METHODS : this.isNumber(recvTs) ? NUMBER_METHODS : undefined;
+      const prim = methods && Object.hasOwn(methods, m) ? methods[m] : undefined;
       if (prim) {
         const r = this.expr(recvExpr, env, seq);
         const rs = e.arguments.map((a) => this.expr(a, env, seq));
@@ -3105,7 +3138,7 @@ class FunctionTranslator {
     // defined).
     if (ts.isIdentifier(callee)) {
       const sym = this.symbol(callee);
-      if (GLOBAL_FUNCTIONS[callee.text] && isLibSymbol(sym)) {
+      if (Object.hasOwn(GLOBAL_FUNCTIONS, callee.text) && isLibSymbol(sym)) {
         const rs = e.arguments.map((a) => this.expr(a, env, seq));
         return { v: this.prim(GLOBAL_FUNCTIONS[callee.text], this.packArgs(sig, rs, seq), seq), decl: [retTs] };
       }
@@ -3161,7 +3194,7 @@ class FunctionTranslator {
   private arrayMethod(e: ts.CallExpression, recvExpr: ts.Expression, recvTs: ts.Type, m: string, sig: ts.Signature,
     env: Env, seq: Seq): R {
     const ch = this.checker;
-    const method = ARRAY_METHODS[m];
+    const method = Object.hasOwn(ARRAY_METHODS, m) ? ARRAY_METHODS[m] : undefined;
     if (!method) throw new Unsupported(`array method .${m}`, e);
     const retTs = ch.getReturnTypeOfSignature(sig);
     const elem = ch.getTypeArguments(recvTs as ts.TypeReference)[0];
@@ -3420,7 +3453,14 @@ class FunctionTranslator {
           if (!ch.isArrayType(pTs)) throw new Unsupported("a rest parameter that is not an array", d);
           rest = this.types.ty(ch.getTypeArguments(pTs as ts.TypeReference)[0]);
         } else {
-          params.push(this.types.ty(pTs));
+          const param = this.types.ty(pTs);
+          // DOM TimerHandler uses the opaque Function interface. A core
+          // closure does not carry that brand. A nullary callback is also
+          // a valid timer handler, regardless of its discarded result.
+          const timer = params.length === 0 && d.getSourceFile().hasNoDefaultLib
+            && ts.isFunctionDeclaration(d) && (d.name?.text === "setTimeout" || d.name?.text === "setInterval")
+            && pTs.aliasSymbol?.name === "TimerHandler";
+          params.push(timer ? C.or([param, { t: "arrow", params: [], ret: C.notTE }]) : param);
         }
       }
       const sig: PrimSig = { tparams: [...ownerParams, ...own], params, ret: this.types.ty(ch.getReturnTypeOfSignature(gs)) };
@@ -3437,8 +3477,9 @@ class FunctionTranslator {
     if (name === "String") return C.str;
     if (name === "Number") return C.float;
     if (name === "Boolean") return C.bool;
-    this.types.ty(this.checker.getDeclaredTypeOfSymbol(lib.ownerSym));
-    return C.pred(this.ctx.globals.typeName(lib.ownerSym), lib.ownerParams.map(C.tvar));
+    // Use the actual translated receiver. Built-ins such as Array have
+    // reserved predicate names that differ from the source symbol's name.
+    return this.types.ty(this.checker.getDeclaredTypeOfSymbol(lib.ownerSym));
   }
 
   // The receiver's type arguments for the owner's type parameters: Map<string,
@@ -3615,7 +3656,10 @@ class FunctionTranslator {
     // optional chain is not a path: it is evaluated once, then tested.
     const inPlace = (!!sym && !!env.locals.get(sym) && !env.locals.get(sym)!.cell)
       || (!ts.isOptionalChain(left) && !!this.pathOf(left, env));
-    const leftR = inPlace ? undefined : this.bound(this.expr(left, env, seq), seq);
+    // prim.truthy tests a boolean temporary, so it creates no path snapshot.
+    // Keep that operand ourselves, even for a field or identifier.
+    const primitiveTest = op !== K.QuestionQuestionToken && this.needsTruthyPrimitive(lt);
+    const leftR = inPlace && !primitiveTest ? undefined : this.bound(this.expr(left, env, seq), seq);
     const operand = (x: ts.Expression, given?: R): Cont => ({
       run: (e2) => {
         const s2 = new Seq(this.fresh);
@@ -3628,9 +3672,12 @@ class FunctionTranslator {
     // undefined (for ?? and for a truthy ||), and the core's match narrows a
     // bound value, so the front end may drop them too.
     const nullish = ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Void;
-    const leftKept = leftR && op !== K.AmpersandAmpersandToken
-      ? { v: leftR.v, decl: leftR.decl.filter((m) => !(m.flags & nullish)), narrow: leftR.narrow, entry: leftR.entry }
-      : leftR;
+    let leftKept = leftR;
+    if (leftR && op !== K.AmpersandAmpersandToken) {
+      leftKept = primitiveTest
+        ? { ...leftR, narrow: resTs }
+        : { ...leftR, decl: leftR.decl.filter((m) => !(m.flags & nullish)) };
+    }
     const giveLeft = operand(left, leftKept), giveRight = operand(e.right);
     const t = this.fresh.temp("t");
     const body = this.inside(this.types.ty(resTs), () => {
@@ -3733,7 +3780,7 @@ class FunctionTranslator {
       const prop = ch.getPropertyOfType(target, name);
       const fieldTs = prop ? ch.getTypeOfSymbol(prop) : ch.getBaseTypeOfLiteralType(ch.getTypeAtLocation(node));
       const mode: C.Mode = prop && isReadonly(prop) ? "imm" : "mut";
-      return { key: C.name(name), mode, ty: this.types.ty(fieldTs), v: this.use(r, fieldTs, seq) };
+      return { key: C.name(name), mode, ty: this.types.initializerType(fieldTs), v: this.use(r, fieldTs, seq) };
     });
     for (const prop of ch.getPropertiesOfType(target)) {
       if (given.has(prop.name) || !(prop.flags & ts.SymbolFlags.Optional)) continue;
@@ -3808,6 +3855,20 @@ class FunctionTranslator {
     const needsFields = (m: ts.Type) => isObjectish(m) && ch.getPropertiesOfType(m).length > 0 && !brandNarrows(m);
     if ((known.some(unknownish) || r.decl.some(unknownish)) && !members(expected).some(unknownish) && members(expected).some(needsFields))
       throw new Unsupported(`a value known only by its tag, used as ${ch.typeToString(expected)}: an object read through a mutable discriminant (D4), or cast from any`, undefined);
+    // Passing a generic function as a monomorphic callback instantiates
+    // it implicitly in TypeScript. Core requires an explicit TApp here.
+    // Leave overloaded signatures and polymorphic targets alone.
+    const source = r.narrow ?? (r.decl.length === 1 ? r.decl[0] : undefined);
+    if (source && !r.shallow && !r.decl.some(unknownish)) {
+      const actual = source.getCallSignatures();
+      if (actual.length === 1 && actual[0].typeParameters?.length) {
+        const target = expected.getCallSignatures();
+        if (target.length === 1 && !target[0].typeParameters?.length) {
+          const args = this.types.callbackArguments(actual[0], target[0]);
+          if (args) return seq.bind({ e: "tapp", v: value, tys: args });
+        }
+      }
+    }
     return value;
   }
 
@@ -3836,9 +3897,9 @@ class FunctionTranslator {
   // The cast for a narrowed value: the tag part of tsc's type, or, when that
   // cannot be tested (a function, a type variable) but the narrowing only
   // removed null or undefined, a cast that excludes those.
-  private cast(r: R, seq: Seq): C.Value {
+  private cast(r: R, seq: Seq, tag = this.types.discriminant(r.decl, r.narrow!)): C.Value {
     const ch = this.checker;
-    let tag = this.types.tagPart(r.narrow!);
+    tag ??= this.types.tagPart(r.narrow!);
     if (!tag) {
       const removed = r.decl.filter((m) => !ch.isTypeAssignableTo(m, r.narrow!));
       const nullish = ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Void;

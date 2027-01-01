@@ -175,7 +175,7 @@ export function protocolBrand(name: string, elem: C.Ty): C.Field[] {
 
 // The library interfaces, with no class behind them, that a library class can
 // be below by brand: for each, how to find its element type from a class.
-export const LIBRARY_PROTOCOLS = ["Iterable", "ArrayLike"];
+export const LIBRARY_PROTOCOLS = ["Iterable", "ArrayLike", "PromiseLike"];
 
 export const LIBRARY_PREDS: Record<string, { params: string[]; ty: C.Ty }> = {
   Array: {

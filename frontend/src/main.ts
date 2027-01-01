@@ -34,9 +34,13 @@ function load(input: string): { program: ts.Program; config: ts.ParsedCommandLin
 // Where tsc would write each file, and in which module format.
 function emitOf(program: ts.Program, config: ts.ParsedCommandLine): Emit {
   const ignoreCase = !ts.sys.useCaseSensitiveFileNames;
+  // Imported source files need not be explicit roots. getOutputFileNames
+  // requires the full input list, also for computing the common source root.
+  const inputs = program.getSourceFiles().filter((f) => !f.isDeclarationFile && !program.isSourceFileFromExternalLibrary(f));
+  const emitConfig = { ...config, fileNames: inputs.map((f) => f.fileName) };
   return {
     out: (f) => {
-      const outs = ts.getOutputFileNames(config, f.fileName, ignoreCase).filter((o) => /\.[cm]?js$/.test(o));
+      const outs = ts.getOutputFileNames(emitConfig, f.fileName, ignoreCase).filter((o) => /\.[cm]?js$/.test(o));
       return path.resolve(outs[0] ?? f.fileName.replace(/\.[cm]?tsx?$/, ".js"));
     },
     format: (f) => {

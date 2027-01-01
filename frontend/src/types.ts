@@ -42,7 +42,20 @@ export class Types {
     });
   }
 
+  // Named recursion goes through preds. Expanding anonymous types and
+  // growing generic instantiations must also terminate on unsupported input.
+  private depth = 0;
   ty(t: ts.Type): C.Ty {
+    if (this.depth >= 128) throw new Unsupported("type expansion exceeds 128 levels");
+    this.depth++;
+    try {
+      return this.translateType(t);
+    } finally {
+      this.depth--;
+    }
+  }
+
+  private translateType(t: ts.Type): C.Ty {
     const f = t.flags;
     // any and unknown are every value but a tracked exception, as main_named
     // translates Python's Any (App. C.6). The translation casts an any value
@@ -76,7 +89,27 @@ export class Types {
     const decl = sym.declarations?.find(ts.isTypeAliasDeclaration);
     if (!decl?.typeParameters) throw new Unsupported(`generic type ${sym.name}`);
     const params = decl.typeParameters.map((p) => p.name.text);
-    const args = t.aliasTypeArguments!.map((a) => this.ty(a));
+    // TypeScript can omit trailing defaults from aliasTypeArguments.
+    // A default may refer directly to an earlier argument (e.g. P = S).
+    const supplied = [...t.aliasTypeArguments!];
+    for (const param of decl.typeParameters.slice(supplied.length)) {
+      const fallback = param.default;
+      if (!fallback) throw new Unsupported(`missing type argument for ${sym.name}`);
+      const defaultType = this.checker.getTypeFromTypeNode(fallback);
+      const previous = decl.typeParameters.findIndex((p) => this.checker.getTypeAtLocation(p) === defaultType);
+      if (previous >= 0 && previous < supplied.length) {
+        supplied.push(supplied[previous]);
+      } else {
+        // A nested reference needs substitution throughout the default.
+        const referencesParameter = (node: ts.Node): boolean =>
+          (ts.isIdentifier(node) && decl.typeParameters!.some((p) =>
+            this.checker.getSymbolAtLocation(node) === this.checker.getSymbolAtLocation(p.name))) ||
+          !!ts.forEachChild(node, referencesParameter);
+        if (referencesParameter(fallback)) throw new Unsupported("dependent generic default", fallback);
+        supplied.push(defaultType);
+      }
+    }
+    const args = supplied.map((a) => this.ty(a));
     return this.named(sym, params, args, () => this.structural(this.checker.getDeclaredTypeOfSymbol(sym)));
   }
 
@@ -146,6 +179,10 @@ export class Types {
     }
     if (isLibraryClass(t)) return this.libraryType(t);
     if (isLibraryProtocol(t)) return this.libraryProtocol(t as ts.TypeReference);
+    // The constructor (typeof C) and its instances share a symbol. Only
+    // the instance type can define the class predicate and its parameters.
+    if (t.symbol?.flags & ts.SymbolFlags.Class && t.getConstructSignatures().length)
+      throw new Unsupported("class constructor used as a value");
     if (of & ts.ObjectFlags.Class || t.symbol?.flags & ts.SymbolFlags.Class) return this.classType(t);
     if (of & ts.ObjectFlags.Reference) {
       const ref = t as ts.TypeReference;
@@ -219,11 +256,15 @@ export class Types {
       for (const p of params) fields.push({ key: C.name(`%${p.symbol.name}`), mode: "mut", ty: C.tvar(p.symbol.name) });
       const elem = this.iterationElement(target);
       if (elem) fields.push(...protocolBrand("Iterable", this.ty(elem)));
+      // The standard Promise<T> fulfils PromiseLike<T>. Its structural
+      // then method is hidden by the opaque library representation.
+      if (sym.name === "Promise" && params.length === 1 && standardLibrary(sym))
+        fields.push(...protocolBrand("PromiseLike", C.tvar(params[0].symbol.name)));
       return C.and([C.anon, { t: "row", open: true, fields }]);
     });
   }
 
-  // Iterable<T> and ArrayLike<T>: a library object below the protocol by
+  // Iterable<T>, ArrayLike<T> and PromiseLike<T>: a library object below the protocol by
   // brand, such as an array, or, for Iterable, any object with the protocol's
   // fields, as main_named's Python Protocol is a row that ignores the tag.
   private libraryProtocol(t: ts.TypeReference): C.Ty {
@@ -314,7 +355,15 @@ export class Types {
     // fits, so the row is open. Its tag is "": the program builds objects as
     // rows tagged "", as main_named's records are (Row rule), so the type
     // admits no TE row.
-    return C.and([C.anon, { t: "row", open: true, fields: props.map((p) => this.field(p)) }]);
+    const fields = props.map((p) => this.field(p));
+    // These standard interfaces have no constructor, so libraryType
+    // never records the iterator that their mutable counterparts carry.
+    // Derive its element from the actual iterator, retaining every member.
+    if (t.symbol && (t.symbol.name === "ReadonlySet" || t.symbol.name === "ReadonlyMap") && standardLibrary(t.symbol)) {
+      const elem = this.iterationElement(t);
+      if (elem) fields.push(...protocolBrand("Iterable", this.ty(elem)));
+    }
+    return C.and([C.anon, { t: "row", open: true, fields }]);
   }
 
   // A field. An optional field, f?: T, is f: T | undefined (decision D5):
@@ -346,10 +395,82 @@ export class Types {
       return optional ? C.or([t, C.undefinedTy]) : t;
     });
     const retTs = this.checker.getReturnTypeOfSignature(sig);
-    const ret = asType && retTs.flags & ts.TypeFlags.Void ? C.notTE : this.ty(retTs);
+    const discarded = asType && (retTs.flags & ts.TypeFlags.Void) && !promiseResolver(sig);
+    const ret = discarded ? C.notTE : this.ty(retTs);
     const arrow: C.Ty = { t: "arrow", params, ret };
     const tparams = sig.typeParameters?.map((p) => p.symbol.name) ?? [];
     return tparams.length ? { t: "forall", vars: tparams, body: arrow } : arrow;
+  }
+
+  // An explicitly void-returning callback can discard any result. But
+  // substituting void for a generic field's result T in the core gives
+  // undefined. Check the initializer against that precise requirement.
+  initializerType(t: ts.Type): C.Ty {
+    const type = this.ty(t);
+    if (type.t !== "arrow") return type;
+    const sig = t.getCallSignatures()[0];
+    if (!sig?.declaration || ts.isJSDocSignature(sig.declaration) || !(sig.getReturnType().flags & ts.TypeFlags.Void)) return type;
+    const original = this.checker.getSignatureFromDeclaration(sig.declaration);
+    return original && original.getReturnType().flags & ts.TypeFlags.TypeParameter
+      ? { ...type, ret: C.undefinedTy } : type;
+  }
+
+  // Collect candidate type arguments from matching positions. This is
+  // elaboration, not a subtyping rule: CoreCheck still checks the TApp,
+  // its bounds and the entire instantiated arrow against the parameter.
+  callbackArguments(source: ts.Signature, target: ts.Signature): C.Ty[] | undefined {
+    const vars = source.typeParameters!.map((p) => p.symbol.name);
+    const found = new Map<string, C.Ty>();
+    const visit = (s: C.Ty, t: C.Ty): void => {
+      if (s.t === "tvar" && vars.includes(s.name)) {
+        if (!found.has(s.name)) found.set(s.name, t);
+      } else if (s.t === "pred" && t.t === "pred" && s.name === t.name) {
+        zip(s.args ?? [], t.args ?? []);
+      } else if (s.t === "arrow" && t.t === "arrow") {
+        zip(s.params, t.params);
+        visit(s.ret, t.ret);
+      } else if ((s.t === "and" || s.t === "or") && t.t === s.t) {
+        zip(s.args, t.args);
+      } else if (s.t === "row" && t.t === "row") {
+        for (const field of s.fields) {
+          const other = t.fields.find((f) => f.key.name === field.key.name && f.key.pos === field.key.pos);
+          if (other) visit(field.ty, other.ty);
+        }
+      }
+    };
+    const zip = (xs: C.Ty[], ys: C.Ty[]) => {
+      if (xs.length === ys.length) xs.forEach((x, i) => visit(x, ys[i]));
+    };
+    const poly = this.signature(source);
+    if (poly.t !== "forall") return undefined;
+    visit(poly.body, this.signature(target, true));
+    return vars.every((v) => found.has(v)) ? vars.map((v) => found.get(v)!) : undefined;
+  }
+
+  // A user-defined type predicate is just a boolean at run time. Recover
+  // a union case by testing a required singleton tag on the actual value.
+  // Every original arm must decide the test, as CoreCheck also verifies.
+  discriminant(declared: ts.Type[], narrowed: ts.Type): C.Ty | undefined {
+    const objects = declared.filter((m) => m.flags & ts.TypeFlags.Object);
+    if (objects.length < 2 || objects.length !== declared.length) return undefined;
+    const kept = members(narrowed);
+    if (!kept.length || kept.length >= objects.length || !kept.every((m) => objects.includes(m))) return undefined;
+    for (const prop of this.checker.getPropertiesOfType(kept[0])) {
+      if (prop.name.startsWith("__@")) continue;
+      const tags = objects.map((m) => {
+        const f = this.checker.getPropertyOfType(m, prop.name);
+        if (!f || f.flags & (ts.SymbolFlags.Optional | ts.SymbolFlags.GetAccessor | ts.SymbolFlags.SetAccessor)) return;
+        const t = this.checker.getTypeOfSymbol(f);
+        return t.flags & (ts.TypeFlags.StringLiteral | ts.TypeFlags.NumberLiteral | ts.TypeFlags.BooleanLiteral) ? t : undefined;
+      });
+      if (!tags.every((t): t is ts.Type => !!t)) continue;
+      const selected = tags.filter((_, i) => kept.includes(objects[i]));
+      if (tags.some((t, i) => !kept.includes(objects[i]) && selected.includes(t))) continue;
+      return { t: "row", open: true, fields: [
+        { key: C.name(prop.name), mode: "ro", ty: C.or([...new Set(selected)].map((t) => this.ty(t))) },
+      ] };
+    }
+    return undefined;
   }
 
   private named(sym: ts.Symbol, params: string[], args: C.Ty[], build: () => C.Ty): C.Ty {
@@ -357,13 +478,15 @@ export class Types {
     const fail = this.failed.get(name);
     if (fail) throw fail;
     if (!this.preds.has(name)) {
+      const start = this.order.length;
       this.preds.set(name, null);
       this.order.push(name);
       try {
         this.preds.set(name, { params, ty: build() });
       } catch (e) {
-        this.preds.delete(name);
-        this.order = this.order.filter((n) => n !== name);
+        // A nested predicate may refer back to this unfinished definition.
+        // Roll back the whole group so a later use rebuilds it independently.
+        for (const nested of this.order.splice(start)) this.preds.delete(nested);
         if (e instanceof Unsupported) this.failed.set(name, e);
         throw e;
       }
@@ -386,6 +509,9 @@ export class Types {
   // undefined.
   tagPart(t: ts.Type): C.Ty | undefined {
     const F = ts.TypeFlags;
+    // boolean is itself the union true | false. unionMembers folds it
+    // back to boolean, so recognise the base type before descending.
+    if (t.flags & F.Boolean) return C.bool;
     if (t.isUnion()) {
       const parts = this.unionMembers(t).map((m) => this.tagPart(m));
       return parts.every((p) => p) ? C.or(parts as C.Ty[]) : undefined;
@@ -503,11 +629,29 @@ export function isLibraryClass(t: ts.Type): boolean {
   return !!sym && isLibSymbol(sym) && !!(sym.flags & ts.SymbolFlags.Interface) && !!(sym.flags & ts.SymbolFlags.Value);
 }
 
-// Iterable and ArrayLike: library interfaces that library classes are below
+// The two callbacks supplied by the native Promise constructor return
+// undefined (ECMA-262, CreateResolvingFunctions). The executor itself and
+// ordinary user callbacks returning void still have a discarded result.
+function promiseResolver(sig: ts.Signature): boolean {
+  const fn = sig.declaration;
+  if (!fn || !ts.isFunctionTypeNode(fn) || !fn.getSourceFile().hasNoDefaultLib) return false;
+  const p = fn.parent;
+  if (!ts.isParameter(p) || !ts.isFunctionTypeNode(p.parent)) return false;
+  const executor = p.parent.parent;
+  return ts.isParameter(executor) && ts.isConstructSignatureDeclaration(executor.parent)
+    && ts.isInterfaceDeclaration(executor.parent.parent) && executor.parent.parent.name.text === "PromiseConstructor";
+}
+
+function standardLibrary(sym: ts.Symbol): boolean {
+  return !!sym.declarations?.length && sym.declarations.every((d) => d.getSourceFile().hasNoDefaultLib);
+}
+
+// Library interfaces that library classes are below
 // by brand (prims.ts).
 export function isLibraryProtocol(t: ts.Type): boolean {
   const sym = ((t as ts.TypeReference).target ?? t).symbol;
-  return !!sym && isLibSymbol(sym) && LIBRARY_PROTOCOLS.includes(sym.name) && !!(t as ts.TypeReference).target;
+  return !!sym && isLibSymbol(sym) && LIBRARY_PROTOCOLS.includes(sym.name)
+    && (sym.name !== "PromiseLike" || standardLibrary(sym)) && !!(t as ts.TypeReference).target;
 }
 
 // Whether a symbol comes from TypeScript's own library declarations.

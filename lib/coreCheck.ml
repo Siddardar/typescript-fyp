@@ -346,7 +346,16 @@ and expr ctx env e : binding =
       ty (meet ctx a (narrowing ctx d))
   | TApp (v, tys) -> (
       let b = value ctx env v in
-      match b.ty with
+      (* A global function cell starts undefined. After a successful
+         definedness test, (F | undefined) & !undefined is precisely F
+         for a polymorphic function F. Keep all other refinements intact. *)
+      let callable =
+        match b.ty with
+        | And (Or ((Forall _ as f), u), Not v) when u = undefined_ty && v = u -> f
+        | And (Or (u, (Forall _ as f)), Not v) when u = undefined_ty && v = u -> f
+        | t -> t
+      in
+      match callable with
       | Forall (vs, body) when List.length vs = List.length tys ->
           List.iter (fun t -> expect ctx "a type argument" t (Not te)) tys;
           let m = List.combine vs tys in
@@ -395,7 +404,10 @@ let globals (p : program) =
    the type of each let and leto binder: a table from the function's name and
    the binder's to its type. A binder whose name repeats in a function has a
    type for each, and the printer checks none of them. *)
+exception Ill_formed of string list
+
 let program_types (p : program) : result list * (string * string, ty) Hashtbl.t =
+  (match CoreWf.check p with [] -> () | errors -> raise (Ill_formed errors));
   let untyped = List.filter_map (function Skipped { name; ty = None; _ } -> Some name | _ -> None) p in
   let constructors = List.filter_map (function Prim { name; host = Some (Construct _); _ } -> Some name | _ -> None) p in
   let ctx = { sub = CoreSub.make p; untyped; binders = Hashtbl.create 256; fn = ""; constructors } in
@@ -410,7 +422,7 @@ let program_types (p : program) : result list * (string * string, ty) Hashtbl.t 
               None
             with
             | Type_error msg -> Some msg
-            | Invalid_argument msg -> Some ("ill-formed type: " ^ msg)
+            | Invalid_argument msg -> raise (Ill_formed [name ^ ": " ^ msg])
           in
           Some { name; src = Some src; error }
       | _ -> None)

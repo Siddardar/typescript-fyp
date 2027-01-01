@@ -5,7 +5,7 @@
   "description": "Translates a TypeScript subset into the tagged-row core",
   "scripts": {
     "build": "tsc -p .",
-    "test": "npm run build && sh test/run.sh"
+    "test": "npm run build && sh test/run.sh && node ../test/translation.cjs"
   },
   "devDependencies": {
     "@types/node": "20.19.25",

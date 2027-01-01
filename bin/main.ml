@@ -111,7 +111,7 @@ let typecheck path =
       Printf.printf "%d of %d functions type-check\n" (List.length results - bad) (List.length results);
       if bad > 0 then exit 1
 
-let () =
+let main () =
   match Array.to_list Sys.argv with
   | _ :: "typecheck" :: path :: _ -> typecheck path
   | _ :: "core" :: path :: _ -> core path
@@ -120,3 +120,12 @@ let () =
   | _ :: "emit" :: "--instrument" :: path :: _ -> emit ~instrument:true path
   | _ :: "emit" :: path :: _ -> emit path
   | _ -> usage ()
+
+let () =
+  try main () with
+  | CoreCheck.Ill_formed errors ->
+      List.iter (fun e -> prerr_endline ("ill-formed: " ^ e)) errors;
+      exit 2
+  | Yojson.Json_error msg ->
+      prerr_endline ("not JSON: " ^ msg);
+      exit 2

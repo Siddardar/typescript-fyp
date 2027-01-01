@@ -218,6 +218,20 @@ let () =
   (* Inst. *)
   let id = Fun { name = "id"; src = { file = "t.ts"; line = 1 }; lam = { tparams = [ "a" ]; params = [ ("x", TVar "a") ]; ret = TVar "a"; body = Val (v "x"); rest = false } } in
   check "a generic function checks" (ok [ id ]);
+  let poly = Forall ([ "a" ], Arrow ([ TVar "a" ], TVar "a")) in
+  let optional = Or (poly, undefined_ty) in
+  let instantiate t args = fn [ ("p", t) ] float (Let ("g", TApp (v "p", args), App (v "g", [ Num 1. ]))) in
+  let defined t = And (t, Not undefined_ty) in
+  check "defined generic cell" (ok [ instantiate (defined optional) [ float ] ]);
+  check "defined generic cell with reversed union" (ok [ instantiate (defined (Or (undefined_ty, poly))) [ float ] ]);
+  check "optional generic cell is unsafe" (refused [ instantiate optional [ float ] ]);
+  check "another exclusion does not rule out undefined" (refused [ instantiate (And (optional, Not str)) [ float ] ]);
+  check "defined cell still requires matching arity" (refused [ instantiate (defined optional) [] ]);
+  check "defined cell still rejects TE" (refused [ instantiate (defined optional) [ Top ] ]);
+  check "unbound type variables are translation errors"
+    (match CoreCheck.program [ fn [] (TVar "free") (Val Undefined) ] with
+    | exception CoreCheck.Ill_formed (_ :: _) -> true
+    | _ -> false);
   check "an instantiation applies" (ok [ id; fn [] float (Let ("g", TApp (v "id", [ float ]), App (v "g", [ Num 1. ]))) ]);
   check "an argument of the wrong type is refused" (refused [ id; fn [] float (Let ("g", TApp (v "id", [ float ]), App (v "g", [ Str "s" ]))) ]);
   check "a type argument that admits TE is refused" (refused [ id; fn [] Top (Let ("g", TApp (v "id", [ Top ]), Val Undefined)) ]);
