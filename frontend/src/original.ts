@@ -177,6 +177,8 @@ class Rewriter {
   // own or the host's, such as console.
   nameText(id: ts.Identifier, sym0: ts.Symbol): string | undefined {
     const ch = this.ctx.checker;
+    const ns = this.ctx.namespaceCells.get(sym0);
+    if (ns) return this.ownTop.has(sym0) ? undefined : this.ref({ name: ns }) + ".contents";
     if (sym0.flags & ts.SymbolFlags.Alias) {
       const ext = this.externalImport(sym0);
       if (ext) return this.ref(ext);
@@ -401,6 +403,10 @@ export function originalMain(ctx: Ctx, statements: ts.Statement[], defaults: Map
   check(statements[0]);
   const ch = ctx.checker;
   const r = new Rewriter(ctx, false);
+  for (const s of statements) if (ts.isModuleDeclaration(s) && ts.isIdentifier(s.name)) {
+    const sym = ch.getSymbolAtLocation(s.name);
+    if (sym && ctx.namespaceCells.has(sym)) r.ownTop.add(sym);
+  }
   for (const s of statements)
     if (ts.isVariableStatement(s))
       for (const d of s.declarationList.declarations)
@@ -459,7 +465,13 @@ export function originalMain(ctx: Ctx, statements: ts.Statement[], defaults: Map
     }
   }
   const sf = statements[0].getSourceFile();
-  const body = statements.map((s) => r.text(sf, s.getStart(), s.getEnd())).join("\n");
+  const body = statements.map(s => {
+    const text = r.text(sf, s.getStart(), s.getEnd());
+    if (!ts.isModuleDeclaration(s) || !ts.isIdentifier(s.name)) return text;
+    const sym = ch.getSymbolAtLocation(s.name);
+    const cell = sym && ctx.namespaceCells.get(sym);
+    return cell ? text + "\n" + r.ref({ name: cell }) + ".contents = " + s.name.text + ";" : text;
+  }).join("\n");
   return r.result(compile(`function () {\n${body}\n}`));
 }
 

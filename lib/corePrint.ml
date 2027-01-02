@@ -116,6 +116,9 @@ and show_simple = function
   | Read (v, k) -> show_value_atom v ^ "." ^ Row.show_label k
   | Write (v, k, w) -> show_value_atom v ^ "." ^ Row.show_label k ^ " := " ^ show_value_atom w
   | Cast (t, v) -> "<" ^ show_ty t ^ "> " ^ show_value_atom v
+  | Poly (v, a, ts) ->
+      "Λ'" ^ a ^ ". " ^ show_value_atom v ^
+      (if ts = [] then "" else "[" ^ String.concat ", " (List.map show_ty ts) ^ "]")
   | TApp (v, ts) -> show_value_atom v ^ "[" ^ String.concat ", " (List.map show_ty ts) ^ "]"
   | Raise v -> "raise " ^ show_value_atom v
   | RaiseTE v -> "raise_TE " ^ show_value_atom v

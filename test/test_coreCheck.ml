@@ -238,5 +238,31 @@ let () =
   check "a generic function cannot use 'a as a string" (refused [ fn ~tparams:[ "a" ] [ ("x", TVar "a") ] str (Val (v "x")) ])
 
 let () =
+  let unary = Arrow ([ float ], str) and binary = Arrow ([ float; str ], float) in
+  let call t args r = fn [ ("op", t) ] r (App (v "op", args)) in
+  let one = [ Num 0. ] and two = [ Num 0.; Str "s" ] in
+  check "overload exact arity" (ok [ call (And (unary, binary)) two float ]);
+  check "overload reversed order" (ok [ call (And (binary, unary)) one str ]);
+  check "overload checks argument" (refused [ call (And (unary, binary)) [ Num 0.; Num 1. ] float ]);
+  check "overload checks result" (refused [ call (And (unary, binary)) two str ]);
+  check "overload subtype cannot use a shorter branch" (not (sub (And (unary, binary)) (Arrow ([float; str], str))));
+  check "overload must exist on every union arm" (refused [ call (Or (And (unary, binary), unary)) two float ]);
+  check "ambiguous arity is refused" (refused [ call (And (unary, Arrow ([ float ], float))) one str ]);
+  let a = TVar "a" and b = TVar "b" and x = TVar "x" in
+  let diag = Forall ([ "a"; "b" ], Arrow ([ a; b ], a)) in
+  let target = Forall ([ "x" ], Arrow ([ x; x ], x)) in
+  let adapt src ts = fn [ ("op", src) ] target (Poly (v "op", "x", ts)) in
+  check "diagonal instantiation" (ok [ adapt diag [ x; x ] ]);
+  check "diagonal arity" (refused [ adapt diag [ x ] ]);
+  check "diagonal cannot instantiate with TE" (refused [ adapt diag [ x; Top ] ]);
+  check "vacuous abstraction preserves result" (refused [ adapt (Arrow ([ Top; Top ], float)) [] ]);
+  check "no reference generalisation" (refused [ fn [ ("r", row [field ~mode:Mut "v" str]) ] Top (Poly (v "r", "x", [])) ]);
+  check "no capture of enclosing binder"
+    (match CoreCheck.program [ fn ~tparams:["x"] [ ("op", Arrow ([], x)) ] Top (Poly (v "op", "x", [])) ] with
+     | exception CoreCheck.Ill_formed (_ :: _) -> true | _ -> false);
+  check "registered keys do not alias strings" (not (Row.answers (Row.Registered "k") (Row.Name "k")));
+  check "registered keys cannot repeat" (not (Row.well_keyed [Row.Registered "k"; Row.Registered "k"]))
+
+let () =
   Printf.printf "core checker: %d/%d passed\n" (!total - !failures) !total;
   if !failures > 0 then exit 1

@@ -34,6 +34,106 @@ function checked(source) {
   return JSON.parse(json).decls;
 }
 try {
+  const adapted = checked(`
+    function left<A, B>(x: A, y: B): A { return x }
+    const same: <T>(x: T, y: T) => T = left
+    function once(): () => undefined { console.log("once"); return () => undefined }
+    function make(): <X>() => X | undefined { return once() }
+    const f = make()
+    console.log(same === left, same(2, 1), f<number>(), f<string>())
+    type Both = { (x: number, y: string): number; (x: number): string }
+    function unary(op: Both) { return op(1) }
+    function binary(op: Both) { return op(1, "s") }
+  `);
+  assert.ok(JSON.stringify(adapted).includes('"e":"poly"'));
+  assert.equal(adapted.find(d => d.name === "Both").ty.t, "and");
+
+  const views = checked(`
+    function display(x: {text?: string}) { return x.text || "empty" }
+    function fromRequired(x: {text: string}) { return display(x) }
+    function item(x: number | string[] | undefined): string {
+      if (Array.isArray(x)) return x.map(v => v + "!").join(",")
+      return String(x)
+    }
+    function render(d: Record<string, number | string[] | undefined>) {
+      return Object.keys(d).map(k => item(d[k])).filter(Boolean).join("/")
+    }
+    function narrow(d: Record<string, "x"[]>) { return render(d) }
+    console.log(fromRequired({text:"ok"}), narrow({k:["x"]}), ["", "a", ""].filter(Boolean).join())
+  `);
+  assert.match(JSON.stringify(views.find(d => d.name === "render")), /ReadonlyDict/);
+  assert.match(JSON.stringify(views.find(d => d.name === "item")), /ReadonlyArray/);
+
+  checked(`
+    interface Leaf { readonly kids?: Leaf[]; readonly n: number }
+    interface Tree extends Leaf { kids?: Tree[]; n: number }
+    function makeLeaf(): Leaf | undefined {
+      let current: Tree | undefined = undefined
+      const leaf: Tree = { n: 0 }
+      function set() { leaf.n = 1; current = leaf }
+      set()
+      return current
+    }
+    console.log(makeLeaf()?.n)
+    interface Box<A> { readonly value: A }
+    function step(b: Box<(n: number) => number>): Box<(n: number) => number> { return b }
+    function loop(initial: Box<(n: number) => number>) {
+      let b: Box<any> = initial
+      for (let i = 0; i < 2; i++) b = step(b)
+      return step(b).value(3)
+    }
+    console.log(loop({value: n => n + 1}))
+  `);
+
+  const negatives = translate("test.ts", `
+    function change(x: {text?: string}) { x.text = undefined }
+    function writer(x: {text: string}) { change(x) }
+    function alias(x: {text?: string}) { const y = x; y.text = undefined }
+    function aliasWriter(x: {text: string}) { alias(x) }
+    interface PublicNode { readonly kids?: PublicNode[]; readonly n: number }
+    interface Tree extends PublicNode { kids?: Tree[]; n: number }
+    function expose(tree: Tree): PublicNode { return tree }
+    interface Box<A> { readonly value: A }
+    function consume(b: Box<(n: number) => number>) { return b.value(2) }
+    function erased(b: Box<any>) { return consume(b) }
+    function loses(b: Box<(n: number) => number>, bad: Box<any>) {
+      let x: Box<any> = b
+      for (let i = 0; i < 2; i++) { consume(x); x = bad }
+    }
+    type Ambiguous = { (x: number): number; (x: string): string }
+    function ambiguous(f: Ambiguous) { return f(1) }
+    type Optional = { (x: number): number; (x: number, y?: string): string }
+    function optional(f: Optional) { return f(1) }
+  `);
+  const errors = run(bin, ["typecheck", "-"], negatives, 1).stdout;
+  for (const n of ["writer", "aliasWriter", "expose", "erased", "loses"])
+    assert.ok(errors.split("\n").some(l => l.startsWith("error  " + n + " ")), errors);
+  assert.match(errors, /lacks a callable signature/);
+  for (const n of ["ambiguous", "optional"])
+    assert.ok(JSON.parse(negatives).decls.some(d => d.name === n && d.d === "skipped"));
+
+  // A separately emitted fallback must see the namespace object that
+  // originalMain initializes. It still counts as skipped.
+  const ns = translate("test.ts", `
+    namespace Settings { export const defaults = { n: 7 } }
+    function fallback(x = Settings.defaults) { return x.n }
+    console.log(fallback())
+  `);
+  assert.ok(JSON.parse(ns).decls.some(d => d.name === "fallback" && d.d === "skipped" && d.original));
+  const nsJS = run(bin, ["js", "-"], ns).stdout;
+  assert.equal(run(process.execPath, ["-"], nsJS).stdout, "7\n");
+
+  const symbols = translate("test.ts", `
+    const badge = Symbol.for("badge")
+    interface Info { [badge]?: boolean; badge: string }
+    function getBadge(i: Partial<Info>) { return i[badge] }
+  `);
+  assert.ok(JSON.parse(symbols).decls.some(d => d.name === "getBadge" && d.d === "fun"));
+  run(bin, ["typecheck", "-"], symbols);
+  const symbolJS = run(bin, ["js", "-"], symbols).stdout;
+  assert.equal(run(process.execPath, ["-"], symbolJS +
+    '\nconsole.log(getBadge({[Symbol.for("badge")]: true, badge: "string"}))').stdout, "true\n");
+
   const decls = checked(`
     function id(): <A>(x: A) => A { return x => x }
     function nested(): <A>() => (x: A) => A { return () => x => x }

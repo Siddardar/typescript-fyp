@@ -47,7 +47,11 @@ let list_opt f = function None -> [] | Some j -> list f j
 let token j = match string j with "" -> Row.Anon | c -> Row.Tok c
 
 let key j =
-  match (field_opt "name" j, field_opt "pos" j) with
+  match field_opt "registered" j with
+  | Some s ->
+      if field_opt "name" j <> None || field_opt "pos" j <> None then fail "a symbol key cannot have another label";
+      Row.Registered (string s)
+  | None -> match (field_opt "name" j, field_opt "pos" j) with
   | Some n, None -> Row.Name (string n)
   | None, Some i -> Row.Pos (int i)
   | Some n, Some i -> Row.Composite (string n, int i)
@@ -151,6 +155,7 @@ and expr j =
       let arm a = (pattern (field "p" a), expr (field "body" a)) in
       Match (value (field "v" j), list arm (field "arms" j))
   | "cast" -> Cast (ty (field "ty" j), value (field "v" j))
+  | "poly" -> Poly (value (field "v" j), string (field "binder" j), list ty (field "tys" j))
   | "tapp" -> TApp (value (field "v" j), list ty (field "tys" j))
   | "raise" ->
       let v = value (field "v" j) in

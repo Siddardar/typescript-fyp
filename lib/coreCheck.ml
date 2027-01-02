@@ -68,7 +68,19 @@ let is_empty ctx t = CoreSub.is_empty ctx.sub t
 let sub ctx a b = CoreSub.sub ctx.sub a b
 
 let expect ctx what a b =
-  if not (sub ctx a b) then fail "%s: %s is not a subtype of %s" what (show a) (show b)
+  if not (sub ctx a b) then
+    let hint =
+      match a, b with
+      | Pred (p, xs), Pred (q, ys) when p = q && List.length xs = List.length ys ->
+          List.combine xs ys
+          |> List.mapi (fun i (x, y) ->
+                 match y with
+                 | Arrow _ when x = Not te -> Some (Printf.sprintf " (type argument %d of %s lacks a callable signature)" (i + 1) p)
+                 | _ -> None)
+          |> List.find_map Fun.id |> Option.value ~default:""
+      | _ -> ""
+    in
+    fail "%s: %s is not a subtype of %s%s" what (show a) (show b) hint
 
 (* A & B, leaving out what adds nothing, so types in messages stay readable. *)
 let meet ctx a b = if sub ctx a b then a else if sub ctx b a then b else And (a, b)
@@ -88,8 +100,16 @@ let row_disjuncts ctx t =
 (* The function type to apply: one that every case of t is below, such as
    (() -> Float) from (undefined | (() -> Float)) & !undefined. App's premise,
    t <: the arrow, is checked where it is used. *)
-let as_arrow ctx t =
-  let arrow_of (d : CoreSub.disjunct) = List.find_map (function CoreSub.AArrow (ps, r) -> Some (ps, r) | _ -> None) d.pos in
+let as_arrow ?arity ctx t =
+  let arrow_of (d : CoreSub.disjunct) =
+    let arrows = List.filter_map (function CoreSub.AArrow (ps, r) -> Some (ps, r) | _ -> None) d.pos in
+    match arity, arrows with
+    | Some n, _ :: _ :: _ ->
+        (* Never fall back to a different arity when checking an overload. *)
+        (match List.filter (fun (ps, _) -> List.length ps = n) arrows with [a] -> Some a | _ -> None)
+    | _, a :: _ -> Some a
+    | _ -> None
+  in
   match disjuncts ctx t with
   | [] -> None
   | d :: _ -> (
@@ -242,7 +262,7 @@ and value_ty ctx env v = (value ctx env v).ty
 (* App: f's type is below (P1, ..., Pn) -> R, each argument checks against
    its P_i, a missing trailing one admits undefined, and the result is R. *)
 and apply ctx env what (fb : binding) args =
-  let ps, r = match as_arrow ctx fb.ty with Some x -> x | None -> fail "%s is applied but has type %s" what (show fb.ty) in
+  let ps, r = match as_arrow ~arity:(List.length args) ctx fb.ty with Some x -> x | None -> fail "%s is applied but has type %s" what (show fb.ty) in
   let n = List.length ps in
   List.iteri
     (fun i a ->
@@ -344,6 +364,13 @@ and expr ctx env e : binding =
       let a = value_ty ctx env v in
       decided ctx [] a d;
       ty (meet ctx a (narrowing ctx d))
+  | Poly ((Var _ as v), a, ts) ->
+      (* WF checks freshness. Abstract only a bound function, never a
+         computation or a mutable reference. Inst uses the ordinary rules. *)
+      let b = if ts = [] then value ctx env v else expr ctx env (TApp (v, ts)) in
+      if b.rest <> None || as_arrow ctx b.ty = None then fail "type abstraction needs a fixed function value";
+      ty (Forall ([a], b.ty))
+  | Poly _ -> fail "type abstraction needs a bound variable"
   | TApp (v, tys) -> (
       let b = value ctx env v in
       (* A global function cell starts undefined. After a successful

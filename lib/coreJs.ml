@@ -38,7 +38,7 @@ let reserved =
     "extends"; "false"; "finally"; "for"; "function"; "if"; "import"; "in"; "instanceof"; "new"; "null"; "return"; "super";
     "switch"; "this"; "throw"; "true"; "try"; "typeof"; "var"; "void"; "while"; "with"; "yield"; "let"; "static";
     "implements"; "interface"; "package"; "private"; "protected"; "public"; "await"; "arguments"; "eval"; "undefined";
-    "NaN"; "Infinity"; "globalThis"; "console"; "String"; "Number"; "Array"; "Object"; "Symbol"; "Error"; "TypeError";
+    "NaN"; "Infinity"; "globalThis"; "console"; "String"; "Number"; "Array"; "Object"; "Reflect"; "Symbol"; "Error"; "TypeError";
     "JSON"; "Math"; "require"; "exports"; "module"; "CastError"; "InstrumentError" ]
 
 (* Each core name's JavaScript identifier, and the identifiers given out. *)
@@ -145,11 +145,13 @@ let js_number f =
 (* --- types, as run-time tests ------------------------------------------------ *)
 
 let key_js = function
+  | Row.Registered name -> "Symbol.for(" ^ js_string name ^ ")"
   | Row.Name f | Row.Composite (f, _) -> js_string f
   | Row.Pos i -> string_of_int i
 
 (* A field of [o], a variable or a read from one. *)
 let field_of o = function
+  | Row.Registered _ as k -> index o (atom (key_js k))
   | Row.Name f | Row.Composite (f, _) -> dot o f
   | Row.Pos i -> index o (atom (string_of_int i))
 
@@ -367,7 +369,7 @@ function __extend(o, fields, hidden) {
 // properties, brands included, but not its tag.
 function __keys(v) {
   if (Array.isArray(v)) return v.length;
-  return Object.getOwnPropertyNames(v).filter((k) => k !== __TAG).length;
+  return Reflect.ownKeys(v).filter((k) => k !== __TAG).length;
 }|} );
     ( "__skipped",
       [],
@@ -501,7 +503,7 @@ let rec occurs_v f = function Var x -> x = f | Lam l -> occurs_lam f l | _ -> fa
 and occurs_lam f l = List.mem_assoc f l.params || occurs f l.body
 
 and occurs f = function
-  | Val v | Read (v, _) | Cast (_, v) | TApp (v, _) | Raise v | RaiseTE v -> occurs_v f v
+  | Val v | Read (v, _) | Cast (_, v) | TApp (v, _) | Poly (v, _, _) | Raise v | RaiseTE v -> occurs_v f v
   | App (g, args) | AppSpread (g, args) -> occurs_v f g || List.exists (occurs_v f) args
   | Let (x, a, b) | Leto (x, a, b) -> x = f || occurs f a || occurs f b
   | LetRec (bs, b) -> List.exists (fun (g, _, l) -> g = f || occurs_lam f l) bs || occurs f b
@@ -593,7 +595,7 @@ let count_uses (l : lam) =
     List.iter (fun (x, _) -> bind k x) l.params;
     e k l.body
   and e k = function
-    | Val x | Read (x, _) | Cast (_, x) | TApp (x, _) | Raise x | RaiseTE x -> v k x
+    | Val x | Read (x, _) | Cast (_, x) | TApp (x, _) | Poly (x, _, _) | Raise x | RaiseTE x -> v k x
     | App (f, args) | AppSpread (f, args) ->
         v k f;
         List.iter (v k) args
@@ -739,7 +741,7 @@ let plan (top : lam) =
         walk fn (new_block block) ((f, ps) :: tg) true l.body
     | Let (x, a, b) | Leto (x, a, b) ->
         (match a with
-        | Val (Var y) | TApp (Var y, _) | Cast (_, Var y) when String.length x > 0 && x.[0] = '%' -> Hashtbl.replace stands_for x y
+        | Val (Var y) | TApp (Var y, _) | Poly (Var y, _, _) | Cast (_, Var y) when String.length x > 0 && x.[0] = '%' -> Hashtbl.replace stands_for x y
         | New _ | NewWith _ -> Hashtbl.replace built x ()
         | _ -> ());
         walk fn block tg false a;
@@ -757,7 +759,7 @@ let plan (top : lam) =
             List.iter (bind fn blk tail) (pattern_vars p);
             walk fn blk tg tail body)
           arms
-    | Val v | Read (v, _) | Cast (_, v) | TApp (v, _) | Raise v | RaiseTE v -> value fn v
+    | Val v | Read (v, _) | Cast (_, v) | TApp (v, _) | Poly (v, _, _) | Raise v | RaiseTE v -> value fn v
     | App (f, args) | AppSpread (f, args) ->
         value fn f;
         List.iter (value fn) args
@@ -775,7 +777,7 @@ let plan (top : lam) =
   let after x s = match Hashtbl.find_opt binders x with Some b -> b.after <- S.remove x s | None -> () in
   let rec names_v acc = function Var x -> S.add (real x) acc | Lam l -> names_e acc l.body | _ -> acc
   and names_e acc = function
-    | Val v | Read (v, _) | Cast (_, v) | TApp (v, _) | Raise v | RaiseTE v -> names_v acc v
+    | Val v | Read (v, _) | Cast (_, v) | TApp (v, _) | Poly (v, _, _) | Raise v | RaiseTE v -> names_v acc v
     | App (f, args) | AppSpread (f, args) -> List.fold_left names_v (names_v acc f) args
     | Let (_, a, b) | Leto (_, a, b) -> names_e (names_e acc a) b
     | LetRec (bs, b) -> names_e (List.fold_left (fun acc (_, _, l) -> names_e acc l.body) acc bs) b
@@ -942,7 +944,7 @@ let rec bound_once e =
   let once x = x = "_" || count binds x <= 1 in
   let v = function Lam l -> List.for_all (fun (x, _) -> once x) l.params && bound_once l.body | _ -> true in
   match e with
-  | Val x | Read (x, _) | Cast (_, x) | TApp (x, _) | Raise x | RaiseTE x -> v x
+  | Val x | Read (x, _) | Cast (_, x) | TApp (x, _) | Poly (x, _, _) | Raise x | RaiseTE x -> v x
   | App (f, args) | AppSpread (f, args) -> v f && List.for_all v args
   | Let (x, a, b) | Leto (x, a, b) -> once x && bound_once a && bound_once b
   | LetRec (bs, b) -> List.for_all (fun (f, _, l) -> once f && v (Lam l)) bs && bound_once b
@@ -959,7 +961,7 @@ let row_order tok inits = if is_tuple tok inits then List.sort (fun a b -> compa
 let evars e =
   let v x = match resolve x with Var y -> [ y ] | _ -> [] in
   match e with
-  | Val x | TApp (x, _) | Read (x, _) | Raise x | RaiseTE x | Cast (_, x) -> v x
+  | Val x | TApp (x, _) | Poly (x, _, _) | Read (x, _) | Raise x | RaiseTE x | Cast (_, x) -> v x
   | App (f, args) | AppSpread (f, args) -> v f @ List.concat_map v args
   | New (tok, inits) -> List.concat_map (fun i -> v i.ivalue) (row_order tok inits)
   | NewWith (_, _, args, inits) -> List.concat_map v args @ List.concat_map (fun i -> v i.ivalue) inits
@@ -988,6 +990,7 @@ let render_with ~keep vars render =
 
 (* A row field's name in an object literal. *)
 let prop_key = function
+  | Row.Registered _ as k -> "[" ^ key_js k ^ "]"
   | Row.Name f | Row.Composite (f, _) -> if valid_ident f then f else js_string f
   | Row.Pos i -> string_of_int i
 
@@ -1173,11 +1176,11 @@ and dest_of d j =
   | Drop -> (if j.s.[0] = '{' then "(" ^ j.s ^ ")" else j.s) ^ ";\n"
 
 (* An expression a single JavaScript expression prints: no statements. *)
-and is_exp = function Val _ | TApp _ | Read _ | New _ | NewWith _ | App _ | AppSpread _ -> true | _ -> false
+and is_exp = function Val _ | TApp _ | Poly _ | Read _ | New _ | NewWith _ | App _ | AppSpread _ -> true | _ -> false
 
 and exp ~drop e =
   match e with
-  | Val v | TApp (v, _) -> value v
+  | Val v | TApp (v, _) | Poly (v, _, _) -> value v
   | Read (v, k) -> field_of (value v) k
   | New (tok, inits) -> row tok inits
   | NewWith (c, _, args, inits) ->
@@ -1297,7 +1300,7 @@ and expr d e =
       Hashtbl.replace aliases x v;
       let b = expr d body in
       pre ^ check ^ b
-  | Let (x, (Val v | TApp (v, _)), body) when single x && alias_target v ->
+  | Let (x, (Val v | TApp (v, _) | Poly (v, _, _)), body) when single x && alias_target v ->
       Hashtbl.replace aliases x v;
       expr d body
   | Let (x, rhs, body) when is_exp rhs && single x && count uses x = 1 ->
@@ -1379,7 +1382,7 @@ and expr d e =
       let b = expr d body in
       pre ^ (if Hashtbl.mem merged x then "" else "let " ^ x' ^ ";\n") ^ "try {\n" ^ a ^ "} catch (__e) {\n" ^ x'
       ^ " = __e instanceof __TE ? __row(\"TE\", [[0, __e.v]]) : __row(\"UE\", [[0, __e]]);\n}\n" ^ check ^ b
-  | (Val v | TApp (v, _)) when d = Drop && (match resolve v with Var x -> not (waiting x) | _ -> true) -> flush ()
+  | (Val v | TApp (v, _) | Poly (v, _, _)) when d = Drop && (match resolve v with Var x -> not (waiting x) | _ -> true) -> flush ()
   | e ->
       let pre, j = render_with ~keep:false (evars e) (fun () -> exp ~drop:(d = Drop) e) in
       pre ^ dest_of d j
@@ -1503,7 +1506,7 @@ exception No_impl of string
 let rec names_value acc = function Var x -> x :: acc | Lam l -> names_expr acc l.body | _ -> acc
 
 and names_expr acc = function
-  | Val v | Read (v, _) | Cast (_, v) | TApp (v, _) | Raise v | RaiseTE v -> names_value acc v
+  | Val v | Read (v, _) | Cast (_, v) | TApp (v, _) | Poly (v, _, _) | Raise v | RaiseTE v -> names_value acc v
   | App (f, args) | AppSpread (f, args) -> List.fold_left names_value (names_value acc f) args
   | Let (_, a, b) | Leto (_, a, b) -> names_expr (names_expr acc a) b
   | LetRec (bs, b) -> names_expr (List.fold_left (fun acc (_, _, l) -> names_expr acc l.body) acc bs) b
@@ -1578,7 +1581,7 @@ let program_names (all : program) =
     List.iter (fun (x, _) -> add x) l.params;
     e l.body
   and e = function
-    | Val x | Read (x, _) | Cast (_, x) | TApp (x, _) | Raise x | RaiseTE x -> v x
+    | Val x | Read (x, _) | Cast (_, x) | TApp (x, _) | Poly (x, _, _) | Raise x | RaiseTE x -> v x
     | App (f, args) | AppSpread (f, args) ->
         v f;
         List.iter v args

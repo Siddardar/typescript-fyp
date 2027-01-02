@@ -336,8 +336,20 @@ export class Types {
     const calls = t.getCallSignatures();
     const props = checker.getPropertiesOfType(t);
     if (calls.length > 0) {
-      if (calls.length > 1) throw new Unsupported("overloaded function type");
       if (props.length > 0) throw new Unsupported("callable object type");
+      if (calls.length > 1) {
+        // Disjoint arities need no ordering rule. Reject signatures where
+        // omission, rest or a receiver could make that partition ambiguous.
+        const fixed = (s: ts.Signature) => !s.thisParameter && !s.typeParameters?.length &&
+          s.parameters.every(p => {
+            const d = p.valueDeclaration;
+            return d && ts.isParameter(d) && !d.dotDotDotToken && !checker.isOptionalParameter(d);
+          });
+        if (!calls.every(fixed) || new Set(calls.map(s => s.parameters.length)).size !== calls.length
+            || t.getConstructSignatures().length || checker.getIndexInfosOfType(t).length)
+          throw new Unsupported("overloaded function type");
+        return C.and(calls.map(s => this.signature(s, true)));
+      }
       return this.signature(calls[0], true);
     }
     if (t.getConstructSignatures().length > 0) throw new Unsupported("class");
@@ -369,11 +381,34 @@ export class Types {
   // A field. An optional field, f?: T, is f: T | undefined (decision D5):
   // tsc already gives it that type under strict. A method is a field holding
   // a function.
+  // Only the standard global registry gives a reproducible identity.
+  // A local Symbol() or a computed expression cannot be replayed at a read.
+  registeredKey(index: ts.Expression): string | undefined {
+    const ch = this.checker;
+    if (!ts.isIdentifier(index)) return;
+    const d = ch.getSymbolAtLocation(index)?.valueDeclaration;
+    if (!d || !ts.isVariableDeclaration(d) || !ts.isVariableDeclarationList(d.parent) ||
+        !(d.parent.flags & ts.NodeFlags.Const) || !ts.isVariableStatement(d.parent.parent) ||
+        !ts.isSourceFile(d.parent.parent.parent) || d.getSourceFile() !== index.getSourceFile() ||
+        d.end > index.pos) return;
+    const init = d.initializer;
+    if (!init || !ts.isCallExpression(init) || !ts.isPropertyAccessExpression(init.expression)
+        || init.expression.name.text !== "for" || init.arguments.length !== 1 || !ts.isStringLiteral(init.arguments[0])) return;
+    const recv = init.expression.expression;
+    const sym = ch.getSymbolAtLocation(recv);
+    if (ts.isIdentifier(recv) && recv.text === "Symbol" && sym && standardLibrary(sym)) return init.arguments[0].text;
+  }
+
   private field(p: ts.Symbol): C.Field {
     const F = ts.SymbolFlags;
     if (p.flags & (F.GetAccessor | F.SetAccessor)) throw new Unsupported("getter or setter");
     // A symbol-keyed field, [Symbol.iterator], is named by its source
     // spelling; tsc's own name for it carries an internal number.
+    const decl = p.declarations?.[0];
+    if (decl && ts.isPropertySignature(decl) && ts.isComputedPropertyName(decl.name)) {
+      const registered = this.registeredKey(decl.name.expression);
+      if (registered !== undefined) return { key: { registered }, mode: fieldMode(p), ty: this.ty(this.checker.getTypeOfSymbol(p)) };
+    }
     const key = p.name.startsWith("__@") ? `%${this.checker.symbolToString(p)}` : p.name;
     return { key: C.name(key), mode: fieldMode(p), ty: this.ty(this.checker.getTypeOfSymbol(p)) };
   }
@@ -433,7 +468,7 @@ export class Types {
         zip(s.args, t.args);
       } else if (s.t === "row" && t.t === "row") {
         for (const field of s.fields) {
-          const other = t.fields.find((f) => f.key.name === field.key.name && f.key.pos === field.key.pos);
+          const other = t.fields.find((f) => f.key.name === field.key.name && f.key.pos === field.key.pos && f.key.registered === field.key.registered);
           if (other) visit(field.ty, other.ty);
         }
       }

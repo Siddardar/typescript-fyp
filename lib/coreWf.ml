@@ -96,6 +96,10 @@ let check (p : program) : string list =
         value where tvs scope v;
         List.iter (fun (pat, body) -> expr where tvs (pattern where tvs scope pat) body) arms
     | Cast (t, v) -> ty where tvs t; value where tvs scope v
+    | Poly (v, a, ts) ->
+        value where tvs scope v;
+        if S.mem a tvs then err "%s: type abstraction shadows %s" where a;
+        List.iter (ty where (S.add a tvs)) ts
     | TApp (v, ts) -> value where tvs scope v; List.iter (ty where tvs) ts
   (* The scope inside an arm: the pattern's binders added. *)
   and pattern where tvs scope = function

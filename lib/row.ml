@@ -12,6 +12,7 @@ type token =
 type kind = Open | Closed
 
 type label =
+  | Registered of string  (* Symbol.for, distinct from string keys *)
   | Name of string  (* f, a named field *)
   | Pos of int  (* i, an unnamed positional field, 0-based *)
   | Composite of string * int  (* f@i, a named positional field *)
@@ -19,6 +20,7 @@ type label =
 (* Whether a field with key [field] answers a read of [demand]. *)
 let answers field demand =
   match (field, demand) with
+  | Registered f, Registered g -> f = g
   | Name f, Name g -> f = g
   | Pos i, Pos j -> i = j
   | Composite (f, i), Composite (g, j) -> f = g && i = j
@@ -26,8 +28,8 @@ let answers field demand =
   | Composite (_, i), Pos j -> i = j
   | _ -> false
 
-let name_of = function Name f | Composite (f, _) -> Some f | Pos _ -> None
-let pos_of = function Pos i | Composite (_, i) -> Some i | Name _ -> None
+let name_of = function Name f | Composite (f, _) -> Some f | Pos _ | Registered _ -> None
+let pos_of = function Pos i | Composite (_, i) -> Some i | Name _ | Registered _ -> None
 
 let no_duplicates xs =
   let sorted = List.sort compare xs in
@@ -35,11 +37,14 @@ let no_duplicates xs =
   check sorted
 
 (* No two keys name the same field, so no read is answered twice. *)
-let well_keyed keys = no_duplicates (List.filter_map name_of keys) && no_duplicates (List.filter_map pos_of keys)
+let well_keyed keys =
+  no_duplicates (List.filter_map (function Registered s -> Some s | _ -> None) keys)
+  && no_duplicates (List.filter_map name_of keys) && no_duplicates (List.filter_map pos_of keys)
 
 let show_token = function Anon -> {|""|} | Tok c -> "tok(" ^ c ^ ")"
 
 let show_label = function
+  | Registered f -> Printf.sprintf "[Symbol.for(%S)]" f
   | Name f -> f
   | Pos i -> string_of_int i
   | Composite (f, i) -> f ^ "@" ^ string_of_int i

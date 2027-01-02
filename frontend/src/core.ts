@@ -19,7 +19,7 @@ export type Ty =
   | { t: "tvar"; name: string }
   | { t: "forall"; vars: string[]; body: Ty };
 
-export interface Key { name?: string; pos?: number }
+export interface Key { registered?: string; name?: string; pos?: number }
 export type Mode = "imm" | "mut" | "ro";
 export interface Field { key: Key; mode: Mode; ty: Ty }
 
@@ -51,6 +51,7 @@ export type Expr =
   | { e: "write"; v: Value; key: Key; rhs: Value }
   | { e: "match"; v: Value; arms: { p: Pattern; body: Expr }[] }
   | { e: "cast"; ty: Ty; v: Value }
+  | { e: "poly"; v: Value; binder: string; tys: Ty[] }
   | { e: "tapp"; v: Value; tys: Ty[] }
   | { e: "raise"; v: Value; tracked?: boolean }
   | { e: "leto"; x: string; rhs: Expr; body: Expr };

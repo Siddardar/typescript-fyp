@@ -341,7 +341,16 @@ and row_diff_empty ctx c negs =
 (* Function types are never empty: a function that never returns has every
    result type. An intersection of them is covered when one of them is below
    a negative. *)
-and funs_empty ctx pos neg = List.exists (fun p -> List.exists (fun n -> fun_sub ctx p n) neg) pos
+and funs_empty ctx pos neg =
+  (* A shorter overload says nothing about the result at a longer
+     arity. Keep JS prefix subtyping for ordinary single arrows only. *)
+  let overloaded = List.length (List.filter (function AArrow _ -> true | _ -> false) pos) > 1 in
+  let covers p n =
+    match p, n with
+    | AArrow (xs, _), AArrow (ys, _) when overloaded && List.length xs <> List.length ys -> false
+    | _ -> fun_sub ctx p n
+  in
+  List.exists (fun p -> List.exists (covers p) neg) pos
 
 (* A function taking fewer parameters can be called with more arguments:
    JavaScript drops the extras. *)

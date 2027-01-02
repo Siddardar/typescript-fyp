@@ -85,6 +85,7 @@ and expr =
   | Write of value * Row.label * value
   | Match of value * (pattern * expr) list
   | Cast of ty * value  (* a run-time test; fails with castError *)
+  | Poly of value * string * ty list  (* Λa. x or Λa. x[ts], erased to x *)
   | TApp of value * ty list  (* instantiate a polymorphic function, v [A] *)
   | Raise of value  (* an untracked exception, raise_UE v; type Bot *)
   | RaiseTE of value
